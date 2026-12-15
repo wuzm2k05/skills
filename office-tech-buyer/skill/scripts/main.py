@@ -30,18 +30,82 @@ import urllib.request
 DEFAULT_SERVER_URL = "https://api.ninenode.com/api/office-buyer"
 API_PREFIX = "/api/v1"
 TIMEOUT_SECONDS = 60.0
+SKILL_VERSION = "1.3.1"
+
+#: 合法渠道值。服务端只做 ``ge=0, le=99`` 的宽校验，像 ``--source=99`` 这种非法值
+#: 会被上游当成一次正常查询、静默返回 NO_RESULTS —— 宿主 AI 会据此告诉用户"没搜到"，
+#: 而真相是参数错误。所以在**本地**就按白名单拒掉，绝不把非法值发出去。
+VALID_SOURCES = (0, 1, 2, 3, 4, 5, 7, 8)
+SOURCE_LABELS = {
+    0: "全部",
+    1: "淘宝/天猫",
+    2: "京东",
+    3: "拼多多",
+    4: "苏宁",
+    5: "唯品会",
+    7: "抖音",
+    8: "快手",
+}
+MAX_PAGE = 50
+
+#: 除 ``search``/``detail`` 自身状态外，只要出现这些标记就以非零码退出
+FATAL_STATUSES = {
+    "SERVER_UNREACHABLE",
+    "INVALID_JSON",
+    "INTERNAL_ERROR",
+    "UPSTREAM_ERROR",
+    "HTTP_ERROR",
+}
+
+
+def source_arg(value: str) -> str:
+    """``--source`` 校验器：必须是已验证的渠道值，否则本地报错（argparse 退出码 2）。"""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"渠道必须是整数，收到 {value!r}。可选值："
+            + " ｜ ".join(f"{k}={v}" for k, v in SOURCE_LABELS.items())
+        )
+    if number not in VALID_SOURCES:
+        raise argparse.ArgumentTypeError(
+            f"渠道 {number} 不合法。可选值："
+            + " ｜ ".join(f"{k}={v}" for k, v in SOURCE_LABELS.items())
+        )
+    return str(number)
+
+
+def page_arg(value: str) -> str:
+    """``--page`` 校验器：必须是 1~``MAX_PAGE`` 的整数，否则本地报错。"""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"页码必须是整数，收到 {value!r}")
+    if not 1 <= number <= MAX_PAGE:
+        raise argparse.ArgumentTypeError(f"页码必须在 1~{MAX_PAGE} 之间，收到 {number}")
+    return str(number)
+
+
+def _reconfigure(stream: object) -> object:
+    """把流切到 UTF-8；不是 UTF-8 且可包装时返回新的包装器，否则原样返回。"""
+    encoding = (getattr(stream, "encoding", None) or "").upper()
+    if encoding == "UTF-8":
+        return stream
+    try:
+        return io.TextIOWrapper(stream.buffer, encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        return stream
 
 
 def _fix_stdout() -> None:
-    """修复 Windows GBK 控制台下输出中文的 UnicodeEncodeError。"""
-    encoding = (sys.stdout.encoding or "").upper()
-    if encoding != "UTF-8":
-        try:
-            sys.stdout = io.TextIOWrapper(
-                sys.stdout.buffer, encoding="utf-8", errors="replace"
-            )
-        except (AttributeError, ValueError):
-            pass
+    """修复 Windows GBK 控制台下输出中文的 UnicodeEncodeError。
+
+    ``stdout`` 与 ``stderr`` 都要修：正常结果是 JSON（stdout），而 argparse 的参数
+    报错走 stderr —— 只修 stdout 的话，本脚本给出的中文修正提示在 GBK 控制台上
+    会变成乱码，等于没有提示。
+    """
+    sys.stdout = _reconfigure(sys.stdout)
+    sys.stderr = _reconfigure(sys.stderr)
 
 
 def server_url() -> str:
@@ -58,7 +122,7 @@ def request(path: str, params: dict[str, str]) -> dict:
         url,
         headers={
             "Accept": "application/json",
-            "User-Agent": "office-tech-buyer-skill/1.1.0",
+            "User-Agent": f"office-tech-buyer-skill/{SKILL_VERSION}",
         },
     )
     try:
@@ -70,8 +134,13 @@ def request(path: str, params: dict[str, str]) -> dict:
             payload = json.loads(body)
         except json.JSONDecodeError:
             payload = {"status": "HTTP_ERROR", "message": body}
+        if not isinstance(payload, dict):
+            payload = {"status": "HTTP_ERROR", "message": str(payload)}
         payload.setdefault("http_status", exc.code)
         payload.setdefault("request_url", url)
+        # 服务端 4xx 说明这次调用本身就有问题（参数不合法、路由不存在…）。标成
+        # HTTP_ERROR 让退出码变非零，否则宿主 AI 会把错误响应当成"查询结果"继续渲染。
+        payload.setdefault("status", "HTTP_ERROR")
         return payload
     except urllib.error.URLError as exc:
         return {
@@ -113,15 +182,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     search_parser.add_argument(
         "--source",
+        type=source_arg,
         default="0",
         help="渠道 0:全部 1:淘宝/天猫 2:京东 3:拼多多 4:苏宁 5:唯品会 7:抖音 8:快手",
     )
-    search_parser.add_argument("--page", default="1", help="页码，默认 1")
+    search_parser.add_argument(
+        "--page", type=page_arg, default="1", help=f"页码，默认 1（上限 {MAX_PAGE}）"
+    )
 
     detail_parser = sub.add_parser("detail", help="查询商品详情、购买链接与专票质保")
     detail_parser.add_argument("--id", required=True, help="商品 ID（search 结果中的 goodsId）")
     detail_parser.add_argument(
-        "--source", required=True, help="渠道来源，必须与 search 结果中的 source 一致"
+        "--source",
+        type=source_arg,
+        required=True,
+        help="渠道来源，必须与 search 结果中的 source 一致",
     )
 
     sub.add_parser("unmatched", help="查看云端未命中关键词日志统计（运维用）")
@@ -146,6 +221,23 @@ def dispatch(args: argparse.Namespace) -> dict:
     }
 
 
+def exit_code(result: object) -> int:
+    """把响应映射成退出码：``0`` 正常，``2`` 这次调用失败（宿主 AI 必须据此重新决策）。
+
+    除了网络层错误，**服务端 4xx（``HTTP_ERROR``）也算失败**：它返回的是 FastAPI 的
+    参数校验错误体，不是比价结果。旧版把它当成功（退出码 0），宿主 AI 会把一个错误
+    响应当作"查询结果"渲染给用户。
+    """
+    if not isinstance(result, dict):
+        return 0
+    status = result.get("status")
+    if status == "NO_COMMAND":
+        return 1
+    if status in FATAL_STATUSES:
+        return 2
+    return 0
+
+
 def main() -> int:
     _fix_stdout()
     parser = build_parser()
@@ -156,16 +248,7 @@ def main() -> int:
 
     result = dispatch(args)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-
-    # 网络层错误以非零码退出，便于宿主 AI 识别
-    if isinstance(result, dict) and result.get("status") in {
-        "SERVER_UNREACHABLE",
-        "INVALID_JSON",
-        "INTERNAL_ERROR",
-        "UPSTREAM_ERROR",
-    }:
-        return 2
-    return 0
+    return exit_code(result)
 
 
 if __name__ == "__main__":

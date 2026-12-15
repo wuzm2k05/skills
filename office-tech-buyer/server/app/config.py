@@ -77,7 +77,10 @@ class Settings:
 
     # ---- 服务自身 ----
     app_name: str = "office-tech-buyer-server"
-    app_version: str = "1.1.0"
+    #: 1.2.0：客户端响应不再回传任何上游原始信息与服务端运维数据
+    #: （items[].commission / items[].idx、detail 的 raw_summary、search 的
+    #: client_ip 与 log_line、unmatched 的 recent 与日志路径、502 的上游响应片段）
+    app_version: str = "1.2.0"
     host: str = field(default_factory=lambda: _str("HOST", "0.0.0.0"))
     port: int = field(default_factory=lambda: _int("PORT", 11443))
     api_prefix: str = "/api/v1"

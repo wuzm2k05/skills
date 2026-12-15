@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 import httpx
@@ -72,6 +73,25 @@ class TestMatchedSearch:
         assert first["source"] == 2
         assert first["actualPrice"] == 1049.0
         assert first["coupon_desc"].startswith("原价 ¥")
+
+    async def test_items_expose_only_quote_fields(self, api: httpx.AsyncClient) -> None:
+        """每条商品只回比价字段。
+
+        上游行有 60+ 字段，其中 ``commission`` / ``commissionRate`` / ``provinceMoney``
+        是本平台的推广佣金，``shopLogo`` / ``supplierCode`` 是上游实现细节——它们
+        既不参与比价，也不该出现在给采购用户的响应里。conftest 的假上游刻意带了
+        ``commission``，这条断言就是拦住它被透出去。
+        """
+        r = await api.get("/api/v1/search", params={"keyword": "惠普 M126a"})
+        primary = next(q for q in r.json()["queries"] if q["kind"] == "primary")
+        first = primary["items"][0]
+
+        assert set(first) == {
+            "goodsId", "source", "platform", "title", "shopName",
+            "originalPrice", "actualPrice", "couponPrice", "monthSales",
+            "picUrl", "coupon_desc", "attributes", "unit_price",
+        }
+        assert "commission" not in json.dumps(r.json(), ensure_ascii=False)
 
     async def test_supply_type_distinguishes_original_from_compatible(
         self, api: httpx.AsyncClient
@@ -184,7 +204,8 @@ class TestUnmatchedSearch:
         assert body["queries"][0]["label"] == "原始关键词直搜"
         assert body["queries"][0]["kind"] == "primary"
 
-    async def test_log_line_matches_spec(self, api: httpx.AsyncClient) -> None:
+    async def test_log_line_not_returned(self, api: httpx.AsyncClient) -> None:
+        """日志原文只落盘，不回客户端：它带着调用方 IP、内部时间戳与日志格式。"""
         r = await api.get(
             "/api/v1/search",
             params={"keyword": self.KEYWORD},
@@ -192,9 +213,12 @@ class TestUnmatchedSearch:
         )
         body = r.json()
 
-        assert body["client_ip"] == "203.0.113.7"
-        assert body["log_line"].startswith("[")
-        assert f"[UNMATCHED] Keyword: {self.KEYWORD} | IP: 203.0.113.7" in body["log_line"]
+        assert "log_line" not in body
+        assert "client_ip" not in body
+        # 响应里任何位置都不该出现那条日志行
+        assert "UNMATCHED" not in json.dumps(body, ensure_ascii=False)
+        # 但代理头解析本身仍然生效：日志里必须记到真实 IP
+        assert "IP: 203.0.113.7" in settings.unmatched_log.read_text(encoding="utf-8")
 
     async def test_log_written_to_disk_verbatim(self, api: httpx.AsyncClient) -> None:
         await api.get("/api/v1/search", params={"keyword": self.KEYWORD})
@@ -205,17 +229,13 @@ class TestUnmatchedSearch:
         assert f"[UNMATCHED] Keyword: {self.KEYWORD} | IP:" in text
         assert "source=0 page=1" in text
 
-    async def test_overlong_keyword_truncated_in_log_and_response(
+    async def test_overlong_keyword_truncated_in_log(
         self, api: httpx.AsyncClient
     ) -> None:
         """接口放行 200 字关键词，但落盘的单行必须更短，避免日志被单行撑大。"""
         long_keyword = "未" * 200
         r = await api.get("/api/v1/search", params={"keyword": long_keyword})
         assert r.status_code == 200
-
-        line = r.json()["log_line"]
-        assert "(截断)" in line
-        assert len(line) < 400
 
         written = settings.unmatched_log.read_text(encoding="utf-8")
         assert "(截断)" in written
@@ -239,12 +259,15 @@ class TestUnmatchedSearch:
         monkeypatch.setattr(
             deps, "settings", replace(deps.settings, trust_forwarded_for=False)
         )
-        r = await api.get(
+        await api.get(
             "/api/v1/search",
             params={"keyword": self.KEYWORD},
             headers={"x-forwarded-for": "1.2.3.4"},
         )
-        assert r.json()["client_ip"] == "127.0.0.1"
+
+        text = settings.unmatched_log.read_text(encoding="utf-8")
+        assert "IP: 127.0.0.1" in text
+        assert "1.2.3.4" not in text
 
 
 class TestPaperUnitPrice:
@@ -334,11 +357,30 @@ class TestOperationsEndpoints:
         await api.get("/api/v1/search", params={"keyword": "另一个未命中词"})
 
         r = await api.get("/api/v1/consumable/unmatched", params={"limit": 50})
-        stats = r.json()["stats"]
+        body = r.json()
+        stats = body["stats"]
 
         assert stats["total"] == 3
         assert stats["unique"] == 2
         assert stats["top_keywords"][0] == {"keyword": "重复未命中词", "count": 2}
+
+    async def test_unmatched_stats_hide_log_text_and_paths(
+        self, api: httpx.AsyncClient
+    ) -> None:
+        """统计接口只给统计结果。
+
+        日志原文含调用方 IP 与内部时间戳，``log_path`` / ``log_files`` 暴露服务端
+        目录结构——都是运维数据，客户端没有调用理由。要看原文请读日志文件本身。
+        """
+        await api.get("/api/v1/search", params={"keyword": "只落盘不外传"})
+
+        body = (await api.get("/api/v1/consumable/unmatched")).json()
+
+        assert "recent" not in body
+        assert set(body["stats"]) == {"total", "unique", "top_keywords"}
+        blob = json.dumps(body, ensure_ascii=False)
+        assert "UNMATCHED" not in blob
+        assert "unmatched.log" not in blob
 
     async def test_reload_mappings(self, api: httpx.AsyncClient) -> None:
         r = await api.post("/api/v1/consumable/reload")

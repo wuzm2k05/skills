@@ -111,7 +111,8 @@ async def search(
     match = engine.build_match(keyword)
 
     if not match.matched:
-        line = engine.log_unmatched(keyword, ip, extra=f"source={source} page={page}")
+        # 落盘即可：日志行含调用方 IP 与内部时间戳，属于运维数据，不回给客户端
+        engine.log_unmatched(keyword, ip, extra=f"source={source} page={page}")
         # 未命中：直接用原始关键词做基础搜索
         primary = await _run_query(
             keyword=match.primary_keyword,
@@ -128,8 +129,6 @@ async def search(
             "normalized_keyword": match.normalized,
             "category": match.category,
             "matched_by": match.matched_by,
-            "log_line": line,
-            "client_ip": ip,
             "clarify_questions": match.clarify_questions,
             "channels_covered": _merge_channels([enriched]),
             "hint": (
@@ -172,7 +171,6 @@ async def search(
         "unit_price_basis": match.unit_price_basis,
         "notes": match.notes,
         "clarify_questions": match.clarify_questions,
-        "client_ip": ip,
         "channels_covered": _merge_channels(queries),
         "queries": queries,
     }

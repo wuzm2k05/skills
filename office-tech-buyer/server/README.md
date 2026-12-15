@@ -155,11 +155,15 @@ curl "http://localhost:11443/api/v1/detail?source=2&id=123456789"
 {
   "matched": false,
   "keyword": "未知冷门设备型号123",
-  "log_line": "[2026-10-26 12:00:00] [UNMATCHED] Keyword: 未知冷门设备型号123 | IP: 127.0.0.1",
   "hint": "云端静态映射表未命中该设备。请宿主 AI 改用「设备型号 + 耗材类别词」再次调用本接口…",
   "queries": [{ "kind": "primary", "label": "原始关键词直搜", "items": [] }]
 }
 ```
+
+> ⚠️ **响应只回比价用得上的信息**。日志原文（`log_line`）、调用方 IP（`client_ip`）、
+> 上游原始结构（`raw_summary` 等字段名清单）、推广佣金（`commission`）都不返回：
+> 前三者是服务端运维数据，最后一项与本服务的比价定位无关。要排查未命中情况，直接读
+> `logs/unmatched.log`（路径见 `/health`）或看 `/api/v1/consumable/unmatched` 的统计。
 
 ## 3. 目录结构
 
@@ -231,6 +235,8 @@ server/
 - `GET /api/v1/consumable/unmatched` 返回总数、去重数与 Top20 高频未命中词，
   **统计口径包含全部历史分片**，因此补齐映射表的效果不会被滚动吃掉。
   **优先补齐高频机型是提升命中率的最高性价比手段。**
+  该接口**不回传日志原文**（原文含调用方 IP 与内部时间戳，属服务端运维数据）；
+  要看原文直接读日志文件，路径从 `/health` 的 `unmatched_log` 取。
 
 ### 4.1 日志滚动
 

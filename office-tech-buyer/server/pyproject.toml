@@ -1,6 +1,6 @@
 [project]
 name = "office-tech-buyer-server"
-version = "1.1.0"
+version = "1.2.0"
 description = "办公设备易采买 —— 云端服务：全品类比价、设备-耗材映射、专票与质保解析"
 readme = "README.md"
 requires-python = ">=3.11"

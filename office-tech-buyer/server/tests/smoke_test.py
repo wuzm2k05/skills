@@ -240,8 +240,11 @@ async def run() -> int:
         body = r.json()
         check("matched=false", body.get("matched") is False)
         check("返回 hint 兜底提示", "hint" in body and len(body["hint"]) > 10)
-        check("记录客户端真实 IP", body.get("client_ip") == "203.0.113.7", str(body.get("client_ip")))
-        check("返回 log_line", body.get("log_line", "").startswith("[") and "UNMATCHED" in body["log_line"])
+        check(
+            "不回传日志原文与调用方 IP",
+            "log_line" not in body and "client_ip" not in body,
+            json.dumps(sorted(body), ensure_ascii=False),
+        )
         check("未命中时仍返回原始关键词查询", body["queries"][0]["label"] == "原始关键词直搜")
         check("未命中日志已落盘", log_path.exists())
         log_text = log_path.read_text(encoding="utf-8")
@@ -348,6 +351,18 @@ async def run() -> int:
         check("识别支持专票", data["invoice"]["supported"] is True, json.dumps(data["invoice"]))
         check("识别质保 1年", data["warranty"]["term"] == "1年", json.dumps(data["warranty"], ensure_ascii=False))
         check("warnings 为空", body["warnings"] == [], str(body["warnings"]))
+        check(
+            "不含任何上游原始结构（连字段名清单都不给）",
+            not any("raw" in k for k in data)
+            and "detail_fields" not in json.dumps(body, ensure_ascii=False),
+            json.dumps(sorted(data), ensure_ascii=False),
+        )
+        check(
+            "不含推广佣金与调用方 IP",
+            "commission" not in json.dumps(body, ensure_ascii=False)
+            and "client_ip" not in body,
+            "",
+        )
 
         print("\n[6] 未授权渠道：拼多多拿不到转链")
         r = await api.get("/api/v1/detail", params={"source": 3, "id": "310001"})
@@ -419,13 +434,21 @@ async def run() -> int:
 
         print("\n[8] 未命中统计")
         r = await api.get("/api/v1/consumable/unmatched", params={"limit": 50})
-        stats = r.json()["stats"]
+        body = r.json()
+        stats = body["stats"]
         # 计数只来自 [3] 的 /search 未命中；原先 [7] 的 mapping 未命中也会写一条，该端点已下线
         check("统计 total >= 1", stats["total"] >= 1, str(stats["total"]))
         check(
             "Top 关键词含未知型号",
             any("未知冷门设备型号123" == k["keyword"] for k in stats["top_keywords"]),
             json.dumps(stats["top_keywords"], ensure_ascii=False),
+        )
+        check(
+            "不回传日志原文与内部路径",
+            "recent" not in body
+            and "log_path" not in stats
+            and "log_files" not in stats,
+            json.dumps(sorted(body), ensure_ascii=False),
         )
 
         print("\n[9] 上游 5xx：重试耗尽后降级为 UPSTREAM_ERROR")

@@ -85,14 +85,24 @@ app.include_router(v1_router, prefix=settings.api_prefix)
 # --------------------------------------------------------------------------- #
 @app.exception_handler(UpstreamError)
 async def upstream_error_handler(request: Request, exc: UpstreamError) -> JSONResponse:
-    logger.warning("上游异常 %s: %s", request.url.path, exc.message)
+    """上游异常的对外响应：只给结论，不回上游原文。
+
+    ``exc.payload`` 里是上游的响应体片段（可能是 HTML 错误页或内部 JSON），
+    它对我们排查有用、对客户端没用，所以只写进服务端日志。客户端拿到的
+    ``message`` 已足够判断"这次调用失败"并据此重试或告知用户。
+    """
+    logger.warning(
+        "上游异常 %s: %s | 上游状态=%s | 响应片段=%s",
+        request.url.path,
+        exc.message,
+        exc.status,
+        (exc.payload or "")[:500],
+    )
     return JSONResponse(
         status_code=502,
         content={
             "status": "UPSTREAM_ERROR",
             "message": exc.message,
-            "upstream_status": exc.status,
-            "detail": exc.payload,
         },
     )
 
@@ -102,7 +112,10 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> JSONRespo
     logger.exception("未处理异常 %s", request.url.path)
     return JSONResponse(
         status_code=500,
-        content={"status": "INTERNAL_ERROR", "message": str(exc)},
+        content={
+            "status": "INTERNAL_ERROR",
+            "message": "服务内部错误，请稍后重试；详细堆栈已写入服务端日志。",
+        },
     )
 
 

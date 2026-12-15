@@ -619,6 +619,10 @@ curl -sS http://127.0.0.1:11443/health | python -m json.tool
 > `/api/v1/consumable/llm-update`，说明它跑的是加 LLM 之前的那次构建，
 > 但 `/health` 的 `version` 同样是 `1.1.0`。**要判断部署是否为最新代码，
 > 看 `/` 返回的 `endpoints` 列表（或比对 `/openapi.json` 的路径集合），不要只看版本号。**
+>
+> 当前版本 **1.2.0**：客户端响应不再回传任何上游原始信息与服务端运维数据。
+> 升级后如果 `search` 的响应里还看得到 `commission`、`client_ip`、`log_line`，
+> 说明跑的还是 1.1.0 的构建。
 
 ```bash
 # 2) 端到端：映射命中（应 matched=true，并带出耗材查询）
@@ -681,7 +685,7 @@ uv run python ../skill/scripts/main.py search --keyword="惠普 M126a"
 | 未命中日志不落盘 | `OFFICE_BUYER_LOG_DIR` 目录不可写；磁盘满 | 日志里会有 `写入未命中日志失败` 告警。**落盘失败不影响接口返回**，所以只看接口是发现不了的 |
 | 日志里客户端 IP 全是网关地址 | 没开 `TRUST_FORWARDED_FOR`，或 uvicorn 少了 `--proxy-headers` | 两者都要有：环境变量 `=1` + 启动命令带 `--proxy-headers --forwarded-allow-ips='*'` |
 | 日志里客户端 IP 明显是伪造的 | 服务直接暴露公网却开着 `TRUST_FORWARDED_FOR=1` | 设为 `0`，或前面挂 Nginx 且只放行内网来源 |
-| 上游返回 502 `UPSTREAM_ERROR` | 上游超时/限流/结构变化 | 看响应里的 `upstream_status` 与 `detail`；调大 `UPSTREAM_TIMEOUT`/`RETRIES`，或降低 `WORKERS` 减小上游压力 |
+| 上游返回 502 `UPSTREAM_ERROR` | 上游超时/限流/结构变化 | 响应只给 `message`；上游状态码与响应片段已写进服务端日志，`./scripts/status.sh --logs 50` 看得到。调大 `UPSTREAM_TIMEOUT`/`RETRIES`，或降低 `WORKERS` 减小上游压力 |
 | 客户端报超时，但服务端日志正常 | 客户端 60s 超时 < 服务端最坏耗时 | 调小 `UPSTREAM_TIMEOUT` / `UPSTREAM_RETRIES`，或调小 `MAX_RELATED_QUERIES` 减少单次请求的上游次数 |
 | 某个渠道总是没数据 | 上游 `sourceType=0` 实测只覆盖淘宝天猫/京东/拼多多 | 这是上游行为，不是配置问题。苏宁/唯品会/抖音/快手要显式传 `source=4/5/7/8`；覆盖范围请读响应的 `channels_covered` |
 | Docker 里 LLM 补录的映射表重启就没了 | `app/data` 没挂载 | 加 `-v $(pwd)/app/data:/app/app/data` |

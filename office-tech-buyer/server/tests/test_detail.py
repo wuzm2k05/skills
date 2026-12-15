@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 
@@ -57,17 +59,26 @@ class TestDetailOk:
         assert data["warranty"]["kind"] == "全国联保"
         assert data["warranty"]["term"] == "1年"
 
-    async def test_drops_raw_payloads_but_keeps_field_summary(
-        self, api: httpx.AsyncClient
-    ) -> None:
-        """原始结构体积大且客户端用不到，只回字段名清单。"""
-        r = await api.get("/api/v1/detail", params={"source": 2, "id": "210001"})
-        data = r.json()["data"]
+    async def test_returns_no_upstream_structures(self, api: httpx.AsyncClient) -> None:
+        """响应里不得出现任何上游原始结构，连字段名清单都不给。
 
-        assert "raw_detail" not in data
-        assert "raw_target" not in data
-        assert "title" in data["raw_summary"]["detail_fields"]
-        assert "appUrl" in data["raw_summary"]["target_fields"]
+        detail 有 69~70 个字段，客户端一个都用不上；而 ``commission``（推广佣金）、
+        ``shopLogo``、``supplierCode`` 之类更不该外流。字段名清单虽然不含值，但它
+        描述的是上游内部结构，同样属于服务端实现细节——一旦回传，客户端就会开始
+        依赖字段名，日后换上游即成为破坏性变更。
+        """
+        r = await api.get("/api/v1/detail", params={"source": 2, "id": "210001"})
+        body = r.json()
+
+        assert "raw_summary" not in body["data"]
+        assert "detail_fields" not in json.dumps(body, ensure_ascii=False)
+        assert "target_fields" not in json.dumps(body, ensure_ascii=False)
+        # clean_detail 只应产出这些比价字段，多一个都算泄漏
+        assert set(body["data"]) == {
+            "goodsId", "source", "platform", "title", "shopName",
+            "buy_url", "coupon_code", "original_price", "actual_price",
+            "coupon_price", "month_sales", "pic_url", "invoice", "warranty",
+        }
 
 
 class TestDetailUnauthorizedChannel:

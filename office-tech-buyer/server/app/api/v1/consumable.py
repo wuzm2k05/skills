@@ -18,11 +18,21 @@ router = APIRouter(tags=["consumable"])
 
 @router.get("/consumable/unmatched", summary="未命中关键词统计（运维用）")
 async def unmatched(limit: int = Query(200, ge=1, le=5000)) -> dict[str, Any]:
-    """查看未命中日志，用于评估映射表缺口并优先补齐高频机型。"""
+    """查看未命中关键词统计，用于评估映射表缺口并优先补齐高频机型。
+
+    只返回统计结果，**不回传日志原文**：原始日志行里带着调用方 IP、内部时间戳与
+    日志格式，属于服务端运维数据，没有交给客户端调用的理由。要看原文请直接读
+    ``logs/unmatched.log``（路径见 ``/health``）。
+
+    ``limit`` 仅为兼容旧调用方保留，不再影响返回内容。
+    """
     stats = engine.unmatched_stats()
     return {
-        "stats": stats,
-        "recent": engine.read_unmatched(limit=limit),
+        "stats": {
+            "total": stats["total"],
+            "unique": stats["unique"],
+            "top_keywords": stats["top_keywords"],
+        }
     }
 
 

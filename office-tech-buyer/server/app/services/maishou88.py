@@ -245,16 +245,19 @@ class MaishouClient:
         返回的，所以截断会按渠道偏斜（实测「戴尔 PowerEdge R750」京东腿从
         20 条被砍到 2 条，纯原装行则整体落在头部之后）。调用方请给足
         ``settings.max_items_per_query``，不要指望在小 limit 下「采样」到全渠道。
+
+        **只输出比价用得上的字段**：上游行里还有 ``commission``（本平台的推广
+        佣金）、``commissionRate``、``provinceMoney``、``shopLogo`` 等几十个字段，
+        它们既不参与比价，也不该出现在给采购用户的响应里，一律不落。
         """
         cleaned: list[dict[str, Any]] = []
-        for idx, raw in enumerate(rows[:limit], start=1):
+        for raw in rows[:limit]:
             source = raw.get("sourceType")
             try:
                 source_int = int(source)
             except (TypeError, ValueError):
                 source_int = 0
             item = {
-                "idx": idx,
                 "goodsId": str(raw.get("goodsId") or ""),
                 "source": source_int,
                 "platform": SOURCE_NAMES.get(source_int, f"渠道{source_int}"),
@@ -263,7 +266,6 @@ class MaishouClient:
                 "originalPrice": _to_float(raw.get("originalPrice")),
                 "actualPrice": _to_float(raw.get("actualPrice")),
                 "couponPrice": _to_float(raw.get("couponPrice")),
-                "commission": _to_float(raw.get("commission")),
                 "monthSales": _to_int(raw.get("monthSales")),
                 "picUrl": raw.get("picUrl") or "",
             }
@@ -278,7 +280,12 @@ class MaishouClient:
         detail: dict[str, Any],
         target: dict[str, Any],
     ) -> dict[str, Any]:
-        """解析详情：购买链接、淘口令、专票与质保。"""
+        """解析详情：购买链接、淘口令、专票与质保。
+
+        **不保留上游原始结构**（``raw_detail`` / ``raw_target``）：detail 有 69~70
+        个字段，客户端一个都用不上，而其中 ``commission``（推广佣金）、``shopLogo``、
+        ``supplierCode`` 之类更不该外流。留一行日志即可，不要随响应出去。
+        """
         title = detail.get("title") or ""
         blob = title + " " + str(detail.get("description") or "") + " " + str(
             detail.get("shopName") or ""
@@ -302,8 +309,6 @@ class MaishouClient:
             "pic_url": detail.get("picUrl") or detail.get("pictUrl") or "",
             "invoice": parse_invoice(blob),
             "warranty": parse_warranty(blob),
-            "raw_detail": detail,
-            "raw_target": target,
         }
 
 

@@ -64,7 +64,7 @@ curl "http://localhost:11443/api/v1/detail?source=2&id=123456789"
 
 ```jsonc
 {
-  "matched": true,                  // false 时客户端宿主 AI 需用「设备型号 + 耗材类别词」再搜一轮
+  "matched": true,                  // false 时客户端宿主 AI 需走两轮兜底（见下）
   "keyword": "惠普 M126a",
   "category": "多功能一体机",
   "matched_by": "consumables",      // consumables | server_hardware | paper_spec | none
@@ -155,10 +155,17 @@ curl "http://localhost:11443/api/v1/detail?source=2&id=123456789"
 {
   "matched": false,
   "keyword": "未知冷门设备型号123",
-  "hint": "云端静态映射表未命中该设备。请宿主 AI 改用「设备型号 + 耗材类别词」再次调用本接口…",
+  "hint": "云端静态映射表未命中该设备…请宿主 AI 走**两轮**兜底…第 2 轮**不要再带型号代码**…",
   "queries": [{ "kind": "primary", "label": "原始关键词直搜", "items": [] }]
 }
 ```
+
+> **未命中时宿主 AI 走两轮兜底**（`hint` 字段就是这条指令的载体）：
+> 第 1 轮用型号做基线搜索，从 `items[].title` 读出**品牌**与**产品名**；
+> 第 2 轮改用「品牌 + 产品名 + 耗材类别词」再查，**不再带型号代码**。
+> 原因是家电/数码品类的官方标题不写型号——实测小米台式净饮机
+> 「小米 台式净饮机 滤芯」官方/自营 12 条，加回型号的「… 滤芯 MRH152」降到 **0 条**。
+> 完整规则见 `../skill/references/answer-rules.md` 第 1 节。
 
 > ⚠️ **响应只回比价用得上的信息**。日志原文（`log_line`）、调用方 IP（`client_ip`）、
 > 上游原始结构（`raw_summary` 等字段名清单）、推广佣金（`commission`）都不返回：

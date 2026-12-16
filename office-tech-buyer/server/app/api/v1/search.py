@@ -105,7 +105,8 @@ async def search(
 
     - 命中映射表：并发查询「主设备 + 原装耗材 + 兼容耗材/扩展配件」，返回 ``matched: true``。
     - 未命中映射表：记录 ``logs/unmatched.log``，仅用原始关键词查询，返回 ``matched: false``，
-      由客户端宿主 AI 按 ``references/answer-rules.md`` 改用「设备型号 + 耗材类别词」二次调用。
+      由客户端宿主 AI 按 ``references/answer-rules.md`` 第 1 节走两轮兜底
+      （型号基线 → 读品牌/产品名 → 「品牌 + 产品名 + 耗材类别词」，第二轮不带型号）。
     """
     ip = client_ip(request)
     match = engine.build_match(keyword)
@@ -132,10 +133,17 @@ async def search(
             "clarify_questions": match.clarify_questions,
             "channels_covered": _merge_channels([enriched]),
             "hint": (
-                "云端静态映射表未命中该设备。请宿主 AI 改用「设备型号 + 耗材类别词」再次调用本接口"
-                "（如「惠普 DeskJet 2720 墨盒」「奔图 P2200 碳粉盒」），以返回的 "
-                "items[].attributes.supply_type / model_code 判断实际在售的原装与兼容耗材；"
-                "不要凭设备型号推测耗材型号，最后与本次主设备结果合并呈现。"
+                "云端静态映射表未命中该设备，本次只是按原始关键词直搜的结果。请宿主 AI 走**两轮**"
+                "兜底（详见 references/answer-rules.md 第 1 节）："
+                "第 1 轮用设备型号做基线搜索（可带一个耗材类别词收窄，如「MRH152 滤芯」），"
+                "从返回的 items[].title 里读出**品牌**与**产品名**；"
+                "第 2 轮改用「品牌 + 产品名 + 耗材类别词」再调用本接口"
+                "（如「小米 台式净饮机 滤芯」「惠普 多功能一体机 墨盒」）。"
+                "⚠️ 第 2 轮**不要再带型号代码**：家电/数码品类的官方标题不写型号，"
+                "带上它会把官方店铺整批挤掉（实测「小米 台式净饮机 滤芯」官方/自营 12 条，"
+                "加回型号后 0 条）。耗材型号是搜出来的结果，不要凭设备型号推测；"
+                "最终以 items[].attributes.supply_type / model_code 判断原装与兼容，"
+                "并与本次主设备结果合并呈现。"
             ),
             # 未命中同样要补属性解析：补搜耗材时宿主 AI 靠 items[].attributes
             # 区分原装/兼容、读 model_code，缺了这一层就只能看到裸标题。

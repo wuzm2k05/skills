@@ -77,8 +77,8 @@ uv run scripts/main.py search --source=0 --keyword='戴尔 PowerEdge R750'
 uv run scripts/main.py search --source=0 --keyword='联想 ThinkCentre M730q 台式机'
 uv run scripts/main.py search --source=0 --keyword='A4 复印纸 70g'
 
-# 配套耗材：设备型号 + 耗材类别词（详见下节）
-uv run scripts/main.py search --source=0 --keyword='惠普 DeskJet 2720 墨盒'
+# 配套耗材：品牌 + 产品名 + 耗材类别词（两轮兜底，详见下节）
+uv run scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
 
 # 指定渠道与页码
 uv run scripts/main.py search --source=2 --keyword='奔图 P2200' --page=2
@@ -104,21 +104,32 @@ uv run scripts/main.py detail --source={source} --id={goodsId}
 
 `data.invoice` / `data.warranty` 与顶层 `invoice_data_available: false` 在当前数据源下没有任何意义，绝对不要使用。
 
-### 查询配套耗材（设备型号 + 耗材类别词）
+### 查询配套耗材（品牌 + 产品名 + 耗材类别词，**不带型号**）
 
-查某台设备的耗材，**不需要先查映射表**，直接把设备型号和一个耗材类别词拼成关键词搜：
+查某台设备的耗材，**不需要先查映射表**：先把设备型号搜一遍读出**品牌与产品名**，
+再用「品牌 + 产品名 + 一个耗材类别词」搜：
 
 ```shell
-uv run scripts/main.py search --source=0 --keyword='惠普 DeskJet 2720 墨盒'
-uv run scripts/main.py search --source=0 --keyword='奔图 P2200 碳粉盒'
-uv run scripts/main.py search --source=0 --keyword='戴尔 PowerEdge R750 2.5寸 硬盘托架'
+# 第 1 轮：用型号做基线，从标题读出「品牌 = 小米、产品名 = 台式净饮机」
+uv run scripts/main.py search --source=0 --keyword='MRH152'
+
+# 第 2 轮：换成品牌 + 产品名 + 类别词 —— 官方店在这里
+uv run scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
+uv run scripts/main.py search --source=0 --keyword='惠普 多功能一体机 墨盒'
+uv run scripts/main.py search --source=0 --keyword='戴尔 服务器 硬盘托架'
 ```
 
-- **为什么带上设备型号**：电商标题普遍写成「适用 惠普 2720 墨盒」，带上机型能同时召回
-  原装款与第三方兼容款，比只搜一个型号代码召回更全。
-- **词序：`{设备} {类别词} {规格}`**。规格必须排在类别词**之后**——实测
-  「戴尔 R750 服务器内存 ECC RDIMM」有 21 条，而把规格挪到类别词前面的
-  「戴尔 R750 ECC RDIMM 服务器内存」只剩 **1 条**。
+- **为什么第二轮不带型号**：**家电/数码品类的官方标题不写型号代码**——小米官方写
+  「米家小米台式净饮机复合滤芯PPC1」，标题里没有 `MRH152`。所以拿型号当筛选条件的
+  每一轮都召不到官方款。实测「小米 台式净饮机 滤芯」官方/自营 12 条，
+  把型号加回去的「小米 台式净饮机 滤芯 MRH152」降到 **0 条**。
+  （打印机品类标题常写机型「适用 惠普 2720 墨盒」，所以第 1 轮带型号仍有意义——
+  它的作用是**读出品牌与产品名**，不是筛选。）
+- **别用裸品牌**：`小米 滤芯` 会召回空气净化器滤芯、加湿器滤芯。产品名（`台式净饮机`）
+  才是收敛的关键。
+- **词序：`{品牌} {产品名} {类别词} {规格}`**。规格排在类别词**之后**——实测
+  「戴尔 服务器 内存 ECC RDIMM」有 21 条，把规格挪到类别词前面的
+  「戴尔 服务器 ECC RDIMM 内存」只剩 **1 条**。
 - **规格只用来看，不用来筛**：不要自行往关键词里加 `RDIMM`/`UDIMM`（上游会当精确
   筛选：8 台服务器同一批 base 从 246 条掉到 70 条）或容量/频率（`32G` 一加 40 条变
   25 条）。规格是否对口看每行的 `items[].attributes.spec_match`。
@@ -129,7 +140,8 @@ uv run scripts/main.py search --source=0 --keyword='戴尔 PowerEdge R750 2.5寸
   **不要加「原装」或「适用」后缀**：上游对这两个词不做筛选，加了只是白占一次查询。
   供应类型改看返回的 `items[].attributes.supply_type`。
 
-类别词怎么选、`matched: false` 时怎么补搜，见 `references/answer-rules.md` 第 1 节。
+两轮兜底的完整走法（含"第一轮怎么读品牌"、"两轮都搜不到官方款时怎么如实收口"），见
+`references/answer-rules.md` 第 1 节。
 
 ### 查看云端未命中日志统计（运维用）
 
@@ -178,7 +190,10 @@ export OFFICE_BUYER_SERVER_URL='http://localhost:11443'
 
 回答前先 Read `references/answer-rules.md`，按规范格式进行 Markdown 渲染。核心要求：
 
-- **先看 `matched` 字段**：为 `false` 时执行「宿主 AI 智能匹配兜底」——用「设备型号 + 耗材类别词」二次调用 `search`（见 `references/answer-rules.md` 第 1 节），再合并展示。不要凭设备型号推测耗材型号。
+- **先看 `matched` 字段**：为 `false` 时执行「宿主 AI 智能匹配兜底」——**两轮搜索**：
+  第一轮用设备型号做基线、从标题读出「品牌 + 产品名」，第二轮用「品牌 + 产品名 + 耗材
+  类别词」再搜（见 `references/answer-rules.md` 第 1 节），再合并展示。
+  **第二轮起绝不带型号代码**；不要凭设备型号推测耗材型号。
 - **数据强绑定**：1 行表格 = 1 条原始记录，严禁跨记录拼凑价格、规格与链接。
 - **必须将购买链接放在表格中**：链接的写法只占两个汉字宽度，不会撑坏表格——“表格太宽/链接太长”不构成省略该列的理由。严禁将链接放在表格外或回答末尾。
 - **【购买链接】紧随【预览】列，不得放在最后一列**：列序固定为

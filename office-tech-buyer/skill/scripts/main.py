@@ -30,7 +30,7 @@ import urllib.request
 DEFAULT_SERVER_URL = "https://api.ninenode.com/api/office-buyer"
 API_PREFIX = "/api/v1"
 TIMEOUT_SECONDS = 60.0
-SKILL_VERSION = "1.3.1"
+SKILL_VERSION = "1.3.2"
 
 #: 合法渠道值。服务端只做 ``ge=0, le=99`` 的宽校验，像 ``--source=99`` 这种非法值
 #: 会被上游当成一次正常查询、静默返回 NO_RESULTS —— 宿主 AI 会据此告诉用户"没搜到"，
@@ -190,7 +190,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--page", type=page_arg, default="1", help=f"页码，默认 1（上限 {MAX_PAGE}）"
     )
 
-    detail_parser = sub.add_parser("detail", help="查询商品详情、购买链接与专票质保")
+    detail_parser = sub.add_parser("detail", help="查询商品详情与购买链接")
     detail_parser.add_argument("--id", required=True, help="商品 ID（search 结果中的 goodsId）")
     detail_parser.add_argument(
         "--source",

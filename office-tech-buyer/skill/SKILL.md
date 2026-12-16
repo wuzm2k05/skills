@@ -5,7 +5,7 @@ display_name_en: "Office Tech Buyer"
 description: "专为企业行政、IT运维与办公采购打造的全品类智能化比价工具。支持电脑整机、服务器、打印机、人体工学椅全网底价查询，独家支持【原装 vs 兼容耗材】精准匹配与复印纸/纸品单价换算。"
 description_zh: "【办公采买不踩坑】支持电脑/服务器/打印机/复印纸/办公椅全网比价，智能匹配耗材型号并区分原装与第三方兼容"
 description_en: "Cross-platform price comparison for office hardware and consumables, with OEM-vs-compatible matching and paper unit-price conversion"
-version: 1.3.1
+version: 1.3.2
 author: 玖结点信息技术有限公司
 icon: "_icon.png"
 homepage: https://github.com/wuzm2k05/skills/office-tech-buyer
@@ -101,8 +101,8 @@ uv run scripts/main.py detail --source={source} --id={goodsId}
 解析注意：`detail` 返回的 JSON 中，`data.buy_url`（购买链接）与 `data.coupon_code`（淘口令）是核心字段。必须读取完整输出，严禁用 `tail` 或管道截断，否则可能导致链接遗失。
 
 `data.goodsId` 是**回填的调用参数**（上游自己返回的 id 常与请求值不同，不要用它去二次查询）。
-顶层 `invoice_data_available: false` 表示上游未提供开票资质字段——此时在回答里整列
-说明一次"平台未提供开票信息"，不要逐行写"专票未标注"。
+
+`data.invoice` / `data.warranty` 与顶层 `invoice_data_available: false` 在当前数据源下没有任何意义，绝对不要使用。
 
 ### 查询配套耗材（设备型号 + 耗材类别词）
 
@@ -182,7 +182,7 @@ export OFFICE_BUYER_SERVER_URL='http://localhost:11443'
 - **数据强绑定**：1 行表格 = 1 条原始记录，严禁跨记录拼凑价格、规格与链接。
 - **必须将购买链接放在表格中**：链接的写法只占两个汉字宽度，不会撑坏表格——“表格太宽/链接太长”不构成省略该列的理由。严禁将链接放在表格外或回答末尾。
 - **【购买链接】紧随【预览】列，不得放在最后一列**：列序固定为
-  `预览 | 购买链接 | 平台 | 店铺类型 | 价格 | 专票/质保 | 核心特征/备注`。
+  `预览 | 购买链接 | 平台 | 店铺类型 | 价格 | 核心特征/备注`。
   表格一宽，最后一列最先被截在可视区外，用户就点不到链接了；把最长的备注列放最后。
 - **缩略图必须先构造+校验**：WorkBuddy **不支持行内 HTML**，尺寸没法靠标签写死，
   只能让图片本身就是小的。用 `scripts/thumb.py` 按各平台 CDN 规则改 `picUrl`，
@@ -193,7 +193,6 @@ export OFFICE_BUYER_SERVER_URL='http://localhost:11443'
 - **规格澄清逻辑**：如果响应中包含 `clarify_questions`，必须先以友好方式向用户询问这些问题，然后再根据用户选择进行二次比价。
 - **区分供应类型**：原装与第三方兼容耗材必须分栏或分行展示，不得混价比较。
 - **纸品按单价横比**：复印纸/文具类必须折算到「¥/包」「¥/卷」「¥/支」再比较总价。
-- **证据不足不臆断**：专票与质保只在有明确字段依据时标注，缺失写"未标注"。
 - **必附数据来源声明**。
 - **交付前跑自检**：`uv run scripts/check_answer.py`，退出码非 0 必须重新生成（见上）。
 

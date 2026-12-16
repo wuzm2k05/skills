@@ -12,11 +12,14 @@
 2. 有该列但单元格为空 / 占位符（`-`、`url` 之类），或直接粘了裸长链接；
 3. 链接写在表格下方、回答末尾、或另起一段的「购买链接：」清单里。
 
-另外还检查两项会「让链接看不见」「把表格撑坏」的排版问题（见 answer-rules 第 2.0 节）：
+另外还检查三项会「让链接看不见」「把表格撑坏」「塞进无信息列」的排版问题
+（见 answer-rules 第 2.0 节）：
 
 4. 【购买链接】被放在**最后一列**——表格一宽，最后一列最先被截在可视区外；
 5. 【预览】列贴了**原图 URL**——WorkBuddy 不支持行内 HTML，图片尺寸只能靠 URL 变形
-   参数控制，贴原图（800×800）会把表格撑成一屏高，把右侧的价格与链接全部顶出屏幕。
+   参数控制，贴原图（800×800）会把表格撑成一屏高，把右侧的价格与链接全部顶出屏幕；
+6. 表格里出现了【专票/质保】这类列——上游详情接口不提供开票资质与质保字段，这一列
+   每行都只能是同一句"未标注"，无法用于比较（见 answer-rules 第 2.0 节）。
 
 第 5 项的判定是**语法层面**的：只检查 URL 是否带有已登记的 CDN 缩略图变形标记、尺寸是否
 在允许范围内。它**证明不了**那张图真的是缩略图——实测有 CDN 对不认识参数静默返回原图
@@ -473,8 +476,39 @@ def check_link_column_order(table: Table) -> list[Violation]:
             message=(
                 "【购买链接】被放在表格最后一列。表格比窗口宽时，最后一列会最先被截在"
                 "可视区外，用户点不到链接。规则 2.0 要求列序为"
-                "`预览 | 购买链接 | 平台 | 店铺类型 | 价格 | 专票/质保 | 核心特征/备注`，"
+                "`预览 | 购买链接 | 平台 | 店铺类型 | 价格 | 核心特征/备注`，"
                 "把最长的备注列留到最后。"
+            ),
+            line=table.start_line,
+            snippet=row_snippet(table.header),
+        )
+    ]
+
+
+#: 【专票/质保】这类「每行都一样」的列：上游不提供开票资质与质保字段，
+#: 列里只可能全是同一句"未标注"，占宽却不能用于比较（answer-rules 第 2.0 节）。
+RE_DROPPED_COLUMN = re.compile(r"专票|发票|开票|质保|保修|联保")
+
+
+def check_dropped_columns(table: Table) -> list[Violation]:
+    """不许把【专票/质保】列加回来——它每行文字都一样，无法用于比较。"""
+    hits = [
+        strip_markup(cell)
+        for cell in table.header
+        if RE_DROPPED_COLUMN.search(strip_markup(cell))
+    ]
+    if not hits:
+        return []
+    return [
+        Violation(
+            rule="DROPPED_COLUMN_PRESENT",
+            severity=SEVERITY_ERROR,
+            message=(
+                f"表格里出现了{'、'.join('【' + h + '】' for h in hits)}列。上游详情接口"
+                "不提供开票资质与质保字段，这一列每一行都只能是同一句「未标注」，"
+                "用户没法拿它在两行之间做比较，已整列删除。开票与质保不写进回答的任何"
+                "位置（数据源没有这个信息，写了就是编），详见 references/answer-rules.md"
+                " 第 2.0 节。不要在表格里加回这一列，也不要以别的名字加回。"
             ),
             line=table.start_line,
             snippet=row_snippet(table.header),
@@ -664,6 +698,7 @@ def analyze(text: str, strict: bool) -> dict:
         violations.extend(check_link_column_order(table))
         violations.extend(check_preview(table))
         violations.extend(check_link_column(table))
+        violations.extend(check_dropped_columns(table))
 
     violations.extend(check_outside_links(lines, table_lines))
 
@@ -722,7 +757,7 @@ def build_instruction(errors: list[Violation]) -> str:
         f"回答未通过交付前自检，共 {len(errors)} 项必须修正。购买链接必须写在表格里，"
         "而且必须让用户看得见：",
         "1) 表格保留【购买链接】列，不得删除；列序固定为"
-        "`预览 | 购买链接 | 平台 | 店铺类型 | 价格 | 专票/质保 | 核心特征/备注`，"
+        "`预览 | 购买链接 | 平台 | 店铺类型 | 价格 | 核心特征/备注`，"
         "链接列紧跟预览列，最长的备注列留到最后；",
         "2) 每个商品那一行的链接单元格填 `[查看详情](https://真实链接)`，不得留空、"
         "写占位符或直接粘长链接；",
@@ -730,8 +765,11 @@ def build_instruction(errors: list[Violation]) -> str:
         "填回对应行；",
         "4) 【预览】列只能写**经 `scripts/thumb.py` 校验通过**的缩略图地址："
         "`![商品名](thumb_url)`；没通过校验的行不放图片、降级为纯文字，"
-        "严禁退回原 picUrl，也严禁用行内 HTML `<img>`（WorkBuddy 不渲染）。",
-        "请重新生成完整回答（保留原有价格/规格/专票等数据与数据来源声明），逐条修正：",
+        "严禁退回原 picUrl，也严禁用行内 HTML `<img>`（WorkBuddy 不渲染）；",
+        "5) 表格里不要【专票/质保】列——上游不提供开票资质与质保字段，这一列每行都"
+        "只能是同一句「未标注」，开票与质保不写进回答的任何位置"
+        "（见 answer-rules 第 2.0 节）。",
+        "请重新生成完整回答（保留原有价格/规格等数据与数据来源声明），逐条修正：",
     ]
     for index, violation in enumerate(errors, start=1):
         where = f"第 {violation.line} 行" if violation.line else "整表"

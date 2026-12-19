@@ -5,7 +5,7 @@ display_name_en: "Office Tech Buyer"
 description: "专为企业行政、IT运维与办公采购打造的全品类智能化比价工具。支持电脑整机、服务器、打印机、人体工学椅全网底价查询，独家支持【原装 vs 兼容耗材】精准匹配与复印纸/纸品单价换算。"
 description_zh: "【办公采买不踩坑】支持电脑/服务器/打印机/复印纸/办公椅全网比价，智能匹配耗材型号并区分原装与第三方兼容"
 description_en: "Cross-platform price comparison for office hardware and consumables, with OEM-vs-compatible matching and paper unit-price conversion"
-version: 1.3.2
+version: 1.3.3
 author: 玖结点信息技术有限公司
 icon: "_icon.png"
 homepage: https://github.com/wuzm2k05/skills/office-tech-buyer

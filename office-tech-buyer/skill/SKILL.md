@@ -5,7 +5,7 @@ display_name_en: "Office Tech Buyer"
 description: "专为企业行政、IT运维与办公采购打造的全品类智能化比价工具。支持电脑整机、服务器、打印机、人体工学椅全网底价查询，独家支持【原装 vs 兼容耗材】精准匹配与复印纸/纸品单价换算。"
 description_zh: "【办公采买不踩坑】支持电脑/服务器/打印机/复印纸/办公椅全网比价，智能匹配耗材型号并区分原装与第三方兼容"
 description_en: "Cross-platform price comparison for office hardware and consumables, with OEM-vs-compatible matching and paper unit-price conversion"
-version: 1.3.3
+version: 1.3.4
 author: 玖结点信息技术有限公司
 icon: "_icon.png"
 homepage: https://github.com/wuzm2k05/skills/office-tech-buyer
@@ -99,8 +99,7 @@ uv run scripts/main.py detail --source={source} --id={goodsId} --pic-url='{该�
 ```
 
 `--pic-url` **务必传**：把该行在 `search` 结果里 `items[].picUrl` 的值原样带过来，
-它是云端构造缩略图的输入。实测**京东**的详情接口未授权（上游返回 `data: null`），
-这类渠道只靠云端自己拿不到图片地址，不传该行就没有缩略图。
+它是云端构造缩略图的输入。
 
 它故意**不是必填**——漏传只应让那一行没有图片，绝不能连购买链接一起失败。云端会把它
 当**不可信输入**过白名单与校验，不合格一律降级为纯文字；客户端不需要也不应该自己处理
@@ -155,12 +154,6 @@ uv run scripts/main.py search --source=0 --keyword='戴尔 服务器 硬盘托�
 
 两轮兜底的完整走法（含"第一轮怎么读品牌"、"两轮都搜不到官方款时怎么如实收口"），见
 `references/answer-rules.md` 第 1 节。
-
-### 查看云端未命中日志统计（运维用）
-
-```shell
-uv run scripts/main.py unmatched
-```
 
 ### 商品缩略图（随 detail 返回，无需本地处理）
 

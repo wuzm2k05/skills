@@ -6,16 +6,22 @@
 1. 映射命中场景（惠普 M126a）→ matched=true 且带出原装/兼容耗材查询
 2. 未命中场景（未知型号）→ matched=false 且写入 logs/unmatched.log
 3. 纸品单价换算（A4 复印纸 70g）
-4. 详情接口的购买链接 / 专票 / 质保解析
+4. 详情接口的购买链接解析与缩略图（preview）探测
 5. 未授权渠道（buy_url 为空）时的 warnings 提示
 6. 上游 5xx 重试耗尽后的 UPSTREAM_ERROR 降级
+7. 缩略图探测的四种结果：通过 / 静默回原图 / 重定向不跟随 / 非图片
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import struct
 import sys
+import tempfile
+import zlib
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -23,10 +29,38 @@ import httpx
 SERVER_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SERVER_DIR))
 
+from app import main as app_main  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.main import app  # noqa: E402
+from app.services import api_log  # noqa: E402
 from app.services import category_engine as engine  # noqa: E402
 from app.services.maishou88 import maishou  # noqa: E402
+from app.services.preview import preview_probe  # noqa: E402
+
+#: 白名单内的假 CDN 主机（``example.com`` 不在白名单，用它会让探测恒定 no_rule）
+CDN_HOST = "img.alicdn.com"
+
+
+def make_png(width: int, height: int) -> bytes:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+PNG_24 = make_png(24, 24)
+PNG_800 = make_png(800, 800)
 
 PASSED: list[str] = []
 FAILED: list[str] = []
@@ -97,9 +131,25 @@ def _detail_payload(goods_id: str, source: int) -> dict:
             "originalPrice": 1299,
             "actualPrice": 1099,
             "monthSales": 5000,
-            "picUrl": "https://example.com/p.jpg",
+            # 必须在 CDN 白名单内，否则缩略图探测恒定 no_rule、新逻辑等于没测。
+            # 带上 goodsId，测试才能用不同 id 驱动探测走不同分支。
+            "picUrl": f"https://{CDN_HOST}/bao/uploaded/i1/{goods_id}.jpg",
         },
     }
+
+
+def _preview_handler(request: httpx.Request) -> httpx.Response:
+    """假 CDN：覆盖 通过 / 静默回原图 / 重定向 / 非图片 四种结果。"""
+    path = request.url.path
+    if "redirect" in path:
+        return httpx.Response(
+            302, headers={"Location": "http://169.254.169.254/latest/meta-data/"}
+        )
+    if "origin800" in path:
+        return httpx.Response(200, content=PNG_800, headers={"content-type": "image/png"})
+    if "garbage" in path:
+        return httpx.Response(200, content=b"not an image", headers={"content-type": "text/plain"})
+    return httpx.Response(200, content=PNG_24, headers={"content-type": "image/png"})
 
 
 def _target_payload(goods_id: str, source: int) -> dict:
@@ -133,6 +183,12 @@ def make_handler(fail_search_times: int = 0):
             )
         if "goods/detail" in url:
             payload = json.loads(request.content.decode("utf-8"))
+            # id 以 ``jd`` 开头：模拟**详情接口未授权**（实测京东 `code 202 jd未授权`，
+            # data 为 null），此时服务端只能靠调用方回传的 pic_url 拿图片地址。
+            if str(payload["goodsId"]).startswith("jd"):
+                return httpx.Response(
+                    200, json={"status": "error", "code": 202, "message": "jd未授权", "data": None}
+                )
             return httpx.Response(200, json=_detail_payload(payload["goodsId"], payload["sourceType"]))
         if "share/getTargetUrl" in url:
             payload = json.loads(request.content.decode("utf-8"))
@@ -145,12 +201,23 @@ def make_handler(fail_search_times: int = 0):
 
 
 async def install_mock(fail_search_times: int = 0) -> None:
-    """把上游 httpx 客户端替换为 MockTransport。"""
+    """把上游 httpx 客户端替换为 MockTransport，并单独给缩略图探测打桩。
+
+    两者的 client 必须**分开**：上游 client 是 ``follow_redirects=True``，
+    缩略图探测器绝不能复用它（复用等于把"不跟随重定向"这道防护打开）。
+    """
     await maishou.startup()
     await maishou.shutdown()
     maishou._client = httpx.AsyncClient(  # noqa: SLF001  (测试专用注入)
         timeout=httpx.Timeout(5.0),
         transport=httpx.MockTransport(make_handler(fail_search_times)),
+    )
+    await preview_probe.startup()
+    preview_probe.cache_clear()
+    preview_probe._client = httpx.AsyncClient(  # noqa: SLF001
+        timeout=httpx.Timeout(5.0),
+        follow_redirects=False,
+        transport=httpx.MockTransport(_preview_handler),
     )
 
 
@@ -160,8 +227,18 @@ async def install_mock(fail_search_times: int = 0) -> None:
 async def run() -> int:
     settings.log_dir.mkdir(parents=True, exist_ok=True)
     log_path = settings.unmatched_log
-    for stale in settings.log_dir.glob(f"{log_path.name}*"):
-        stale.unlink()
+    # 日志目录整段换到临时目录：这是一次独立冒烟，既不该被上次残留影响，
+    # 也不该往真实 logs/ 里灌测试流量（api.log 会被上百次调用写满，把线上
+    # "用户查了什么"的记录搅浑）。中间件与两个写入器都从模块级 settings 取值，
+    # 所以这三处一起换。
+    log_dir = Path(tempfile.mkdtemp(prefix="office-buyer-smoke-"))
+    original_settings = settings
+    patched = replace(settings, log_dir=log_dir)
+    app_main.settings = patched
+    api_log.settings = patched
+    engine.settings = patched
+    api_log.reset_api_log()
+    log_path = patched.unmatched_log
 
     await install_mock()
     transport = httpx.ASGITransport(app=app)
@@ -341,20 +418,36 @@ async def run() -> int:
             convert("A4复印纸70g 500张 单包")["basis"],
         )
 
-        print("\n[5] 详情接口：链接 / 专票 / 质保")
-        r = await api.get("/api/v1/detail", params={"source": 2, "id": "210001"})
+        print("\n[5] 详情接口：链接 / 缩略图")
+        pic = f"https://{CDN_HOST}/bao/uploaded/i1/210001.jpg"
+        r = await api.get(
+            "/api/v1/detail", params={"source": 2, "id": "210001", "pic_url": pic}
+        )
         body = r.json()
         check("status=OK", body.get("status") == "OK", str(body.get("status")))
         data = body["data"]
         check("解析出购买链接", data["buy_url"] == "https://item.example.com/210001", data["buy_url"])
         check("解析出淘口令", data["coupon_code"].startswith("￥"), data["coupon_code"])
-        check("识别支持专票", data["invoice"]["supported"] is True, json.dumps(data["invoice"]))
-        check("识别质保 1年", data["warranty"]["term"] == "1年", json.dumps(data["warranty"], ensure_ascii=False))
-        check("warnings 为空", body["warnings"] == [], str(body["warnings"]))
+        check(
+            "缩略图已逐条校验（返回 24px 地址）",
+            data["preview"] is not None and data["preview"]["width"] == 24
+            and data["preview"]["url"].endswith("_24x24.jpg"),
+            json.dumps(data["preview"], ensure_ascii=False),
+        )
+        check(
+            "warnings 为空（正常商品不该有任何告警）",
+            body["warnings"] == [],
+            str(body["warnings"]),
+        )
         check(
             "不含任何上游原始结构（连字段名清单都不给）",
             not any("raw" in k for k in data)
             and "detail_fields" not in json.dumps(body, ensure_ascii=False),
+            json.dumps(sorted(data), ensure_ascii=False),
+        )
+        check(
+            "不含 pic_url（唯一用途已由服务端完成，客户端拿它没有用处）",
+            "pic_url" not in data and "picUrl" not in json.dumps(body, ensure_ascii=False),
             json.dumps(sorted(data), ensure_ascii=False),
         )
         check(
@@ -363,6 +456,88 @@ async def run() -> int:
             and "client_ip" not in body,
             "",
         )
+
+        print("\n[5a] 详情接口未授权的渠道（实测京东）：靠调用方回传的 pic_url 出图")
+        # 上游 goods/detail 对 jd 前缀的 id 返回 data=null（模拟京东 code 202 jd未授权）
+        jd_pic = f"https://{CDN_HOST}/bao/uploaded/i1/jd210001.jpg"
+        r = await api.get(
+            "/api/v1/detail", params={"source": 2, "id": "jd210001", "pic_url": jd_pic}
+        )
+        body = r.json()
+        check("传了 pic_url → 仍能出缩略图", body["data"]["preview"] is not None,
+              json.dumps(body["data"]["preview"], ensure_ascii=False))
+        check("  购买链接不受详情未授权影响",
+              body["data"]["buy_url"] == "https://item.example.com/jd210001",
+              body["data"]["buy_url"])
+        r = await api.get("/api/v1/detail", params={"source": 2, "id": "jd210001"})
+        body = r.json()
+        check("漏传 pic_url → 只是没有图，链接照常返回",
+              body["data"]["preview"] is None
+              and body["data"]["buy_url"] == "https://item.example.com/jd210001",
+              json.dumps(body["warnings"], ensure_ascii=False))
+
+        print("\n[5b] 缩略图探测的四种结果")
+        # a) 静默回原图：CDN 对不认识的参数返回 800×800，必须判失败并降级
+        r = await api.get(
+            "/api/v1/detail",
+            params={"source": 2, "id": "jd-origin800",
+                    "pic_url": f"https://{CDN_HOST}/origin800.jpg"},
+        )
+        body = r.json()
+        check("静默回原图 → preview 为 null", body["data"]["preview"] is None,
+              json.dumps(body["data"]["preview"]))
+        check("  提示原因（size_mismatch）", any("size_mismatch" in w for w in body["warnings"]),
+              str(body["warnings"]))
+        check("  不回传探测目标主机", "img.alicdn.com" not in " ".join(body["warnings"]),
+              str(body["warnings"]))
+        check("  **购买链接不受影响**",
+              body["data"]["buy_url"] == "https://item.example.com/jd-origin800",
+              body["data"]["buy_url"])
+
+        # b) 重定向：白名单内的 host 想把人引到内网，必须不跟随
+        r = await api.get(
+            "/api/v1/detail",
+            params={"source": 2, "id": "jd-redirect",
+                    "pic_url": f"https://{CDN_HOST}/redirect.jpg"},
+        )
+        body = r.json()
+        check("重定向 → preview 为 null", body["data"]["preview"] is None, "")
+        check("  原因标为 redirect（不是 http_error）",
+              any("redirect" in w for w in body["warnings"]), str(body["warnings"]))
+        check("  **购买链接不受影响**",
+              body["data"]["buy_url"] == "https://item.example.com/jd-redirect",
+              body["data"]["buy_url"])
+
+        # c) 非图片内容
+        r = await api.get(
+            "/api/v1/detail",
+            params={"source": 2, "id": "jd-garbage",
+                    "pic_url": f"https://{CDN_HOST}/garbage.jpg"},
+        )
+        body = r.json()
+        check("非图片内容 → preview 为 null", body["data"]["preview"] is None, "")
+        check("  原因标为 unreadable", any("unreadable" in w for w in body["warnings"]),
+              str(body["warnings"]))
+
+        # d) 白名单之外的地址：一个字节都不发，直接降级
+        r = await api.get(
+            "/api/v1/detail",
+            params={"source": 2, "id": "jd-outside",
+                    "pic_url": "https://evil.example.com/tracker.jpg"},
+        )
+        body = r.json()
+        check("白名单外的 pic_url → preview 为 null（不发请求）",
+              body["data"]["preview"] is None, "")
+        check("  原因标为 no_rule", any("no_rule" in w for w in body["warnings"]),
+              str(body["warnings"]))
+
+        # e) preview_width 白名单：调用方可控维度，非法值必须 400
+        r = await api.get(
+            "/api/v1/detail",
+            params={"source": 2, "id": "210001", "pic_url": pic, "preview_width": 9999},
+        )
+        check("preview_width=9999 返回 400（不放开可控维度）", r.status_code == 400,
+              str(r.status_code))
 
         print("\n[6] 未授权渠道：拼多多拿不到转链")
         r = await api.get("/api/v1/detail", params={"source": 3, "id": "310001"})
@@ -470,7 +645,78 @@ async def run() -> int:
         r = await api.post("/api/v1/consumable/reload")
         check("reload 成功", r.status_code == 200 and r.json()["status"] == "OK")
 
+        print("\n[12] API 访问日志（运维回看：用户都查了什么）")
+        stats = (await api.get("/api/v1/ops/api-log/stats")).json()["stats"]
+        check("stats 有调用量", stats["total"] > 0, str(stats.get("total")))
+        check("stats 按接口分组", any(r["name"] == "/api/v1/search" for r in stats["by_path"]),
+              json.dumps(stats["by_path"], ensure_ascii=False))
+        check("stats 统计了未命中数", "unmatched" in stats, str(stats.get("unmatched")))
+        check("stats 含 Top 查询词",
+              any(r["name"] == "未知冷门设备型号123" for r in stats["top_keywords"]),
+              json.dumps(stats["top_keywords"], ensure_ascii=False)[:200])
+        check(
+            "stats 不回传 IP 列表与逐条原文",
+            "127.0.0.1" not in json.dumps(stats, ensure_ascii=False),
+            "",
+        )
+
+        hits = (await api.get("/api/v1/ops/api-log/search", params={"q": "未知冷门"})).json()
+        check("按关键词检索能命中", hits["count"] >= 1, str(hits["count"]))
+        check(
+            "检索结果已脱敏（无 ip / ua）",
+            all("ip" not in h and "ua" not in h for h in hits["hits"]),
+            json.dumps(hits["hits"][:1], ensure_ascii=False),
+        )
+
+        # 探活路径不该进日志（否则噪声会淹没真实查询）
+        before = (await api.get("/api/v1/ops/api-log/stats")).json()["stats"]["total"]
+        await api.get("/health")
+        after = (await api.get("/api/v1/ops/api-log/stats")).json()["stats"]["total"]
+        check("探活路径不入日志", after == before + 1, f"{before} → {after}（+1 是 stats 自己）")
+
+        print("\n[13] 缩略图的 buy_url 解耦（图片失败绝不影响链接）")
+        for name, pic in [
+            ("静默回原图", f"https://{CDN_HOST}/origin800.jpg"),
+            ("重定向", f"https://{CDN_HOST}/redirect.jpg"),
+            ("非图片", f"https://{CDN_HOST}/garbage.jpg"),
+            ("白名单外", "https://evil.example.com/x.jpg"),
+            ("畸形 URL", "http://[bad"),
+            ("超长 URL", f"https://{CDN_HOST}/{'a' * 5000}.jpg"),
+        ]:
+            r = await api.get(
+                "/api/v1/detail",
+                params={"source": 2, "id": "jd210001", "pic_url": pic},
+            )
+            body = r.json()
+            check(
+                f"{name}：200 且 buy_url 正常、preview 为 null",
+                r.status_code == 200
+                and body["data"]["preview"] is None
+                and body["data"]["buy_url"] == "https://item.example.com/jd210001",
+                f'{r.status_code} preview={body["data"]["preview"]}',
+            )
+
+        print("\n[14] 渠道（source）语义：用户的筛选不能被内部编排改掉")
+        for source, platform in ((2, "京东"), (3, "拼多多"), (0, "全部")):
+            r = await api.get("/api/v1/search", params={"keyword": "惠普 M126a", "source": source})
+            queries = r.json()["queries"]
+            check(
+                f"source={source} 时所有查询都用该渠道（{platform}）",
+                all(q["source"] == source and q["platform"] == platform for q in queries),
+                json.dumps([(q["kind"], q["source"]) for q in queries], ensure_ascii=False),
+            )
+            check(f"source={source} 时覆盖范围由数据推导",
+                  all(c["source"] in (1, 2, 3) for c in r.json()["channels_covered"]),
+                  json.dumps(r.json()["channels_covered"], ensure_ascii=False))
+
     await maishou.shutdown()
+
+    # 还原（把临时日志目录里的产物顺手清掉，不留垃圾）
+    app_main.settings = original_settings
+    api_log.settings = original_settings
+    engine.settings = original_settings
+    api_log.reset_api_log()
+    shutil.rmtree(log_dir, ignore_errors=True)
 
     print("\n" + "=" * 62)
     print(f"通过 {len(PASSED)} 项，失败 {len(FAILED)} 项")

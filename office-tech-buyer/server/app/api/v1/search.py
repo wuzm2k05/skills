@@ -14,6 +14,10 @@ from ..deps import client_ip
 
 router = APIRouter(tags=["search"])
 
+#: 写进 API 访问日志的 ``query_keywords`` 上限。命中映射表时正常是 1~3 条
+#: （主设备 + 原装耗材 + 兼容耗材），设上限只是防御性措施。
+_MAX_LOGGED_KEYWORDS = 5
+
 
 async def _run_query(
     keyword: str,
@@ -124,6 +128,15 @@ async def search(
             label="原始关键词直搜",
         )
         enriched = _enrich_query(primary, match)
+        # 给 API 访问日志留上下文（中间件负责落盘）：命中与否是最该看的一列
+        request.state.api_log = {
+            "matched": False,
+            "category": match.category,
+            "matched_by": match.matched_by or "none",
+            "queries": 1,
+            "count": enriched["count"],
+            "channels": [c["source"] for c in _merge_channels([enriched])],
+        }
         return {
             "matched": False,
             "keyword": keyword,
@@ -157,7 +170,24 @@ async def search(
         tasks.append(
             _run_query(
                 keyword=step["keyword"],
-                source=step.get("source", source) or source,
+                # ``source`` 一律用**调用方传入的那个**。
+                #
+                # ``plan()`` 与 ``RelatedQuery`` 的 ``source`` 默认都是 0，且当前没有任何
+                # 地方把它设成非 0——也就是这个字段目前**只是"无覆盖"的占位**。
+                # 所以：
+                #   * 原来的 ``step.get("source", source) or source`` 用真值判断，
+                #     会把 0 当假值吃掉，语义含混；
+                #   * 但若直接改成 ``step["source"] if ... is not None``，就变成
+                #     那个占位的 0 **反过来覆盖掉用户的 source** —— 用户传
+                #     ``source=2``（只要京东）时会静默变成 ``0``（全部），是实打实的
+                #     行为回归（实测：source=2 的响应会变成 platform=全部）。
+                # 正确语义是「0 视为无覆盖，非 0 才覆盖」，这样既保留现有行为，
+                # 又给将来的定向关联查询留出扩展点。
+                source=(
+                    step["source"]
+                    if step.get("source") not in (None, 0)
+                    else source
+                ),
                 page=page if step["kind"] == "primary" else 1,
                 limit=settings.max_items_per_query,
                 kind=step["kind"],
@@ -165,6 +195,20 @@ async def search(
             )
         )
     queries = [_enrich_query(q, match) for q in await asyncio.gather(*tasks)]
+    merged_channels = _merge_channels(queries)
+    request.state.api_log = {
+        "matched": True,
+        "category": match.category,
+        "matched_by": match.matched_by,
+        "match_key": match.match_key,
+        "queries": len(queries),
+        "count": sum(q["count"] for q in queries),
+        "channels": [c["source"] for c in merged_channels],
+        "query_keywords": [q["keyword"] for q in queries][:_MAX_LOGGED_KEYWORDS],
+        "failed_queries": sorted(
+            {q["status"] for q in queries if q["status"] != "OK"}
+        ),
+    }
 
     return {
         "matched": True,
@@ -179,7 +223,7 @@ async def search(
         "unit_price_basis": match.unit_price_basis,
         "notes": match.notes,
         "clarify_questions": match.clarify_questions,
-        "channels_covered": _merge_channels(queries),
+        "channels_covered": merged_channels,
         "queries": queries,
     }
 

@@ -23,8 +23,10 @@
 
 第 5 项的判定是**语法层面**的：只检查 URL 是否带有已登记的 CDN 缩略图变形标记、尺寸是否
 在允许范围内。它**证明不了**那张图真的是缩略图——实测有 CDN 对不认识参数静默返回原图
-（HTTP 200 + 原图字节）。真正的保证来自 `scripts/thumb.py` 的逐条像素校验：**只有
-`thumb.py` 返回 `ok: true` 的 URL 才允许写进表格**。
+（HTTP 200 + 原图字节）。真正的保证来自**服务端的 `preview` 探测**（`app/services/preview.py`）：
+它逐条读图片头确认像素，只有通过校验的地址才会出现在 `detail` 的 `data.preview` 里。
+分工是：**服务端决定"这张图能不能用"（`data.preview` 非 null 即可用），
+本脚本负责"有没有按规矩写进表格"。**
 
 `warnings` 留给「链接写了『未获取』」这类需要人工确认、但格式本身合法的情况。
 
@@ -59,7 +61,8 @@ SEVERITY_WARNING = "warning"
 #: 链接列里「确实拿不到链接」的合法写法（answer-rules 第 5 节：没有拿到链接的写"未获取"）
 MISSING_ACK_MARKERS = ("未获取", "未提供", "暂无链接", "未取到")
 
-#: 【预览】列允许出现的缩略图尺寸（px）。Process 见 ``scripts/thumb.py``。
+#: 【预览】列允许出现的缩略图尺寸（px）。来源是服务端 `preview` 探测
+#: （``server/app/services/preview.py``）；缺省 24，服务端另有 `preview_widths` 白名单。
 PREVIEW_SIZE = 24
 #: 带尺寸变形标记的合法上限：24/30/40 都在各 CDN 白名单内，更大的就别用了。
 PREVIEW_MAX_PX = 40
@@ -91,18 +94,25 @@ RE_HTTP = re.compile(r"^https?://", re.I)
 RE_HTML_IMG = re.compile(r"<img\b[^>]*>", re.I)
 #: Markdown 图片语法 ``![alt](url)``。**本技能里允许使用**，但 URL 必须已带缩略图变形标记
 RE_MD_IMAGE = re.compile(r"!\[[^\]\n]*\]\(\s*(<[^>\n]*>|[^()\s]*(?:\([^()]*\)[^()\s]*)*)\s*\)")
-#: 各 CDN 的缩略图变形标记 → 从 URL 里抠出请求尺寸（已逐条实测，见 scripts/thumb.py）
+#: 各 CDN 的缩略图变形标记 → 从 URL 里抠出请求尺寸。
+#: 这些规则由服务端维护（``server/app/services/preview.py`` 的 ``HOST_RULES``），
+#: 这里只做**语法层**识别：认得出标记就说明这个地址经过变形，认不出就当原图。
 RE_THUMB_MARKERS: tuple[tuple[re.Pattern[str], int], ...] = (
-    # 淘宝/天猫：文件名后缀 _24x24.jpg（返回的其实是 webp，只看 URL 形态即可）
-    (re.compile(r"[_~](\d{1,4})x(\d{1,4})\.(?:jpe?g|png|webp)(?:\?|$)", re.I), 1),
+    # 淘宝/天猫：文件名后缀 _24x24.jpg（返回的其实是 webp，只看 URL 形态即可）。
+    # 结尾允许「扩展名 + 查询串」或「直接结尾」——服务端的 alicdn 规则会把原有查询串
+    # 保留在尺寸后缀之后（如 `x.jpg_24x24.jpg?watermark=1`）。
+    (re.compile(r"[_~](\d{1,4})x(\d{1,4})(?:\.(?:jpe?g|png|webp))?(?:\?|$)", re.I), 1),
     # 拼多多 / 快手：?imageMogr2/thumbnail/24x24
     (re.compile(r"imageMogr2/thumbnail/(\d{1,4})x(\d{1,4})", re.I), 1),
     # 快手：?x-oss-process=image/resize,w_24
     (re.compile(r"x-oss-process=image/resize,[^&\s]*w_(\d{1,4})", re.I), 1),
     # 京东：/s24x24_jfs/
     (re.compile(r"/s(\d{1,4})x(\d{1,4})_jfs/", re.I), 1),
-    # 苏宁：_24w_24h_4e
-    (re.compile(r"_(\d{1,4})w_(\d{1,4})h_", re.I), 1),
+    # 苏宁：服务端有**两种**产出形态，都要认得，否则服务端校验通过的图会被本脚本
+    # 误报成 PREVIEW_ORIGINAL_URL：
+    #   * `_24w_24h_4e`（改写自原有的 `_800w_800h_4e` 后缀）
+    #   * `_24w_24h.jpg`（无后缀时的兜底追加，`h` 后是 `.` 而不是 `_`）
+    (re.compile(r"_(\d{1,4})w_(\d{1,4})h(?:_|\.(?:jpe?g|png|webp)|$)", re.I), 1),
 )
 
 
@@ -329,7 +339,8 @@ def thumb_marker_size(url: str) -> int | None:
 
     **这是语法层面的判断**：只认各 CDN 已登记的变形写法。返回 ``None`` 说明 URL 没带
     任何变形标记，很可能就是原图。反过来，带标记也不保证 CDN 真的照做了——实测有 CDN
-    对不认识的参数静默返回原图，所以真伪只能靠 ``scripts/thumb.py`` 逐条验像素。
+    对不认识的参数静默返回原图，所以真伪只能靠**服务端的逐条像素校验**
+    （``server/app/services/preview.py``）来保证。
     """
     for pattern, group in RE_THUMB_MARKERS:
         match = pattern.search(url)
@@ -367,9 +378,9 @@ def check_preview(table: Table) -> list[Violation]:
         return violations
 
     template = (
-        "缩略图必须先用 `uv run scripts/thumb.py --url <picUrl>` 校验，"
-        "把返回的 `thumb_url` 写进 `![商品名](thumb_url)`；"
-        "`ok: false` 的行**不放图片，降级为纯文字**，严禁退回原 picUrl。"
+        "缩略图要用该行 `detail` 返回的 `data.preview.url` 直接写进 "
+        "`![商品名](url)`；`data.preview` 为 `null` 的行**不放图片，降级为纯文字**"
+        "（不要自己给原图拼变形参数——CDN 对不认识的参数会静默返回原图）。"
     )
     rows_with_image = 0
 
@@ -763,9 +774,9 @@ def build_instruction(errors: list[Violation]) -> str:
         "写占位符或直接粘长链接；",
         "3) 严禁把链接、淘口令单独列在表格下方或回答末尾——表格外的链接一律要删掉并"
         "填回对应行；",
-        "4) 【预览】列只能写**经 `scripts/thumb.py` 校验通过**的缩略图地址："
-        "`![商品名](thumb_url)`；没通过校验的行不放图片、降级为纯文字，"
-        "严禁退回原 picUrl，也严禁用行内 HTML `<img>`（WorkBuddy 不渲染）；",
+        "4) 【预览】列只能写该行 `detail` 返回的 `data.preview.url`（"
+        "`![商品名](url)`）；`data.preview` 为 `null` 的行不放图片、降级为纯文字，"
+        "不要自己给原图拼变形参数，也严禁用行内 HTML `<img>`（WorkBuddy 不渲染）；",
         "5) 表格里不要【专票/质保】列——上游不提供开票资质与质保字段，这一列每行都"
         "只能是同一句「未标注」，开票与质保不写进回答的任何位置"
         "（见 answer-rules 第 2.0 节）。",

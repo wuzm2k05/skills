@@ -37,15 +37,28 @@ uv run python -m app.main
 > 上面两条是开发用的前台运行（终端一关就没了）。要在服务器上**后台常驻**，见
 > [第 7 节：后台常驻运行](#7-后台常驻运行启动脚本) —— `./scripts/start.sh` 一行即可。
 
+**想看用户都查了什么**：`logs/api.log`（每次调用一行 JSON），或
+`curl localhost:11443/api/v1/ops/api-log/stats` 看聚合。见
+[第 4.3 节](#43-api-访问日志logsapilog回看用户查了什么)。
+
 ## 2. 接口一览
 
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
 | GET | `/api/v1/search` | 品类识别 + 主设备/耗材/配件并发比价 |
-| GET | `/api/v1/detail` | 购买链接、淘口令、专票与质保解析 |
+| GET | `/api/v1/detail` | 购买链接、淘口令、以及**已校验的缩略图**（`data.preview`） |
 | GET | `/api/v1/consumable/unmatched` | 未命中关键词统计（运维） |
 | POST | `/api/v1/consumable/reload` | 热重载 `app/data/*.json`（运维） |
-| GET | `/health` | 健康检查（含映射表条数与日志滚动状态） |
+| GET | `/api/v1/ops/api-log/stats` | **API 访问日志统计**：调用量、Top 查询词、独立 IP 数（运维） |
+| GET | `/api/v1/ops/api-log/search` | **按关键词/商品 ID 检索调用记录**（已脱敏，运维） |
+| GET | `/health` | 健康检查（含映射表条数、两份日志的路径与滚动状态） |
+
+### `detail` 的两个可选参数
+
+| 参数 | 为什么需要 |
+| :--- | :--- |
+| `pic_url` | **缩略图的输入**，把该行 `search` 结果里的 `items[].picUrl` 原样传回来。**实测京东的详情接口未授权**（上游恒返回 `code 202 jd未授权`、`data: null`），服务端自己拿不到图片地址——不传这个参数，京东整列都没有缩略图。它是**第三方上游数据、属不可信输入**，服务端按白名单 + 四道校验处理，不合格降级为纯文字。**故意不是必填**：漏传只让该行没图，绝不影响 `buy_url`。 |
+| `preview_width` | 缩略图边长，缺省 24。只接受 `OFFICE_BUYER_PREVIEW_WIDTHS` 里的值，其余 400。 |
 
 ### 示例
 
@@ -56,8 +69,12 @@ curl "http://localhost:11443/api/v1/search?keyword=%E6%83%A0%E6%99%AE%20M126a&so
 # 关键词未命中（写入 logs/unmatched.log，返回 matched=false）
 curl "http://localhost:11443/api/v1/search?keyword=%E6%9C%AA%E7%9F%A5%E5%86%B7%E9%97%A8%E8%AE%BE%E5%A4%87%E5%9E%8B%E5%8F%B70123"
 
-# 商品详情
-curl "http://localhost:11443/api/v1/detail?source=2&id=123456789"
+# 商品详情：含已校验的缩略图 preview；为 null 表示该行降级为纯文字
+# pic_url 取自 search 结果的 items[].picUrl（京东等未授权渠道必须传，否则没有缩略图）
+curl "http://localhost:11443/api/v1/detail?source=2&id=123456789&pic_url=https%3A%2F%2Fimg14.360buyimg.com%2F..."
+
+# 指定缩略图边长（只接受服务端已实测的取值，其余 400）
+curl "http://localhost:11443/api/v1/detail?source=2&id=123456789&preview_width=24"
 ```
 
 ### `search` 响应结构
@@ -172,6 +189,40 @@ curl "http://localhost:11443/api/v1/detail?source=2&id=123456789"
 > 前三者是服务端运维数据，最后一项与本服务的比价定位无关。要排查未命中情况，直接读
 > `logs/unmatched.log`（路径见 `/health`）或看 `/api/v1/consumable/unmatched` 的统计。
 
+> ⚠️ **`pic_url` 也不返回了**（原 skill 端 `thumb.py` 已迁入服务端）。它唯一的用途是
+> "构造缩略图地址"，而这件事现在由服务端在 `detail` 内完成（`data.preview`）。
+> 少了这个字段，客户端**在结构上就不可能**把 800×800 的原图写进表格——过去这条规则
+> 是靠四处文档加一个检查器在拦，现在靠字段不存在。
+
+### `detail` 的 `preview` 字段
+
+```jsonc
+{
+  "status": "OK",
+  "goodsId": "…", "source": 2, "platform": "京东",
+  "invoice_data_available": false,
+  "warnings": ["缩略图未取得（size_mismatch），该行按纯文字展示"],
+  "data": {
+    "buy_url": "…", "coupon_code": "…",
+    "preview": { "url": "https://img.alicdn.com/…_24x24.jpg", "width": 24 },
+    // 取不到时： "preview": null
+    "invoice": { … }, "warranty": { … }
+  }
+}
+```
+
+| 要点 | 说明 |
+| :--- | :--- |
+| **已校验** | `preview` 非 null 即表示服务端**读过图片头**确认过真实像素，可直接写进表格。 |
+| **best-effort** | 依赖一次可能超时/被拦的外部探测，**同一 `goodsId` 两次调用可以不同**，不要缓存或断言。 |
+| **失败不影响链接** | 探测失败只让 `preview` 变 null，`buy_url` / `coupon_code` 照常返回——链接是用户下一步就要点的东西。 |
+| **失败原因在 `warnings`** | 只给枚举（`no_rule` / `size_mismatch` / `http_error` / `timeout` / `redirect`），**不回传探测目标主机**（warnings 会进到用户可见的回答里）。 |
+| **`preview_width`** | 缺省 24（WorkBuddy 这类不支持行内 HTML 的宿主的限制）。只接受 `OFFICE_BUYER_PREVIEW_WIDTHS` 里的值，其余 400——这是调用方可控维度，放开等于放大探测流量与缓存基数。 |
+
+缩略图探测的安全与性能要点（为什么**绝不跟随重定向**、为什么用**独立 client 与信号量**、
+为什么**不做 host 级负缓存**），见 `app/services/preview.py` 的模块 docstring 与
+`../skill-server-boundary.md` §2.1 / §4.7~§4.9。
+
 ## 3. 目录结构
 
 ```text
@@ -183,10 +234,12 @@ server/
 │   │   ├── deps.py                # 客户端真实 IP 解析
 │   │   └── v1/
 │   │       ├── search.py          # 搜索路由（并发多查询）
-│   │       ├── detail.py          # 详情路由（链接/专票/质保）
+│   │       ├── detail.py          # 详情路由（购买链接 / 淘口令 / 缩略图）
 │   │       └── consumable.py      # 未命中统计与映射表热重载（运维）
 │   ├── services/
-│   │   ├── maishou88.py           # 上游封装：重试/限流/请求头/清洗/专票质保解析
+│   │   ├── maishou88.py           # 上游封装：重试/限流/请求头/清洗
+│   │   ├── preview.py             # 缩略图：CDN 规则 + 像素校验 + 极短 TTL 缓存
+│   │   ├── api_log.py             # API 访问日志：逐次调用落盘 + 聚合统计
 │   │   └── category_engine.py     # 映射匹配、未命中日志、单价换算
 │   └── data/
 │       ├── consumables.json       # 打印机/复合机 → 墨盒/硒鼓/色带映射
@@ -209,7 +262,7 @@ server/
 ├── tests/
 │   ├── conftest.py                # 公共夹具（打桩上游 + ASGI 客户端）
 │   ├── test_search.py             # 搜索接口：命中/未命中/降级/校验
-│   ├── test_detail.py             # 详情接口与专票、质保解析
+│   ├── test_detail.py             # 详情接口、链接解析与缩略图探测
 │   ├── test_category_engine.py    # 映射匹配与单价换算的保守性
 │   └── smoke_test.py              # 独立端到端冒烟测试（不依赖 pytest）
 ├── document/
@@ -221,7 +274,18 @@ server/
 └── Dockerfile
 ```
 
-## 4. 未命中日志
+## 4. 日志
+
+服务会写**两份日志**，职责不同：
+
+| 文件 | 记什么 | 量级 |
+| :--- | :--- | :--- |
+| `logs/unmatched.log` | **只记**映射表未命中的关键词（用于补齐机型） | 小 |
+| `logs/api.log` | **每一次**接口调用（用于回看用户都查了什么） | 大（逐次一行） |
+
+两份都按大小滚动、路径都从 `/health` 取。
+
+### 4.1 未命中日志
 
 `category_engine.build_match()` 在三张映射表全部未命中时，追加写入 `logs/unmatched.log`：
 
@@ -245,7 +309,7 @@ server/
   该接口**不回传日志原文**（原文含调用方 IP 与内部时间戳，属服务端运维数据）；
   要看原文直接读日志文件，路径从 `/health` 的 `unmatched_log` 取。
 
-### 4.1 日志滚动
+### 4.2 未命中日志滚动
 
 未命中日志是持续增长的运维数据，按大小滚动，无需外部 logrotate：
 
@@ -271,6 +335,80 @@ unmatched.log  →  unmatched.log.1  →  unmatched.log.2  →  …  →  unmatc
 - **当前状态可查**：`GET /health` 返回 `unmatched_log_rotation`
   （上限、备份数、现存分片路径），便于确认滚动是否按预期发生。
 
+### 4.3 API 访问日志（`logs/api.log`）：回看用户查了什么
+
+**每次接口调用写一行 JSON（JSON Lines）**，中间件在 `app/main.py`，组装在
+`app/services/api_log.py`。想回答"用户都查询了什么"时看的就是这份。
+
+```jsonc
+{"ts":"2026-12-19 09:52:20","method":"GET","path":"/api/v1/search","ip":"127.0.0.1",
+ "status":200,"ms":1047.0,"params":{"keyword":"惠普 M126a"},
+ "ua":"Python-urllib/3.11","host":"127.0.0.1:11499",
+ "matched":true,"category":"多功能一体机","matched_by":"consumables","match_key":"M126a",
+ "queries":2,"count":80,"channels":[1,2,3],
+ "query_keywords":["惠普 M126a","惠普 88A 碳粉盒"]}
+
+// detail 一行：
+{"ts":"…","path":"/api/v1/detail","params":{"source":"1","id":"NB0b…","pic_url_host":"img.alicdn.com"},
+ "has_link":true,"has_preview":true,"preview_reason":null,"warnings":0}
+```
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `ts` / `method` / `path` / `ip` / `status` / `ms` | 时间、方法、接口、调用方 IP、状态码、耗时（毫秒） |
+| `params` | **只记有业务含义的查询参数白名单**：`keyword` / `source` / `page` / `id` / `preview_width` / `limit`；**`pic_url` 只记 `pic_url_host`**（CDN 地址又长又无查询意义，但 host 有用） |
+| `ua` / `host` | 截断。前者用来区分**是哪个宿主**在调用（WorkBuddy / 飞书 / 脚本），后者用来区分品牌域名 |
+| `matched` / `category` / `matched_by` / `match_key` | 仅 `search`：命中与否、识别成什么品类、靠哪张表命中的 |
+| `queries` / `count` / `channels` / `query_keywords` | 仅 `search`：实际执行了几条查询、共多少条商品、**实际覆盖**的渠道、以及派生出的查询词 |
+| `has_link` / `has_preview` / `preview_reason` / `warnings` | 仅 `detail`：有没有拿到链接与缩略图、没拿到图的原因、告警条数 |
+
+**想直接看"用户查了什么"用这两条**：
+
+```bash
+# 聚合：调用量、按接口/状态/天的分布、Top 查询词、独立 IP 数
+curl "http://localhost:11443/api/v1/ops/api-log/stats"
+
+# 排查"某个型号都被谁查过"：按子串检索（**已脱敏**，不回 IP 与 UA）
+curl "http://localhost:11443/api/v1/ops/api-log/search?q=奔图"
+```
+
+或直接读文件（JSONL，`jq`/`grep` 直接可用）：
+
+```bash
+# 今天被查得最多的关键词
+jq -r 'select(.path|endswith("/search")) | .params.keyword' logs/api.log | sort | uniq -c | sort -rn | head
+
+# 所有没答上来的查询（最该补映射表的一批）
+jq -c 'select(.matched == false) | {ts, keyword: .params.keyword, count}' logs/api.log
+
+# 看看是哪些宿主在用（UA 能区分 WorkBuddy / 飞书 / 命令行脚本）
+jq -r '.ua' logs/api.log | sort | uniq -c | sort -rn
+
+# 缩略图取不到的分布（按原因）
+jq -r 'select(.path|endswith("/detail")) | .preview_reason' logs/api.log | sort | uniq -c
+```
+
+**几个刻意的取舍**（都有理由，改动前请先看 `app/services/api_log.py` 的模块 docstring）：
+
+- **为什么用 JSONL 而不是像 `unmatched.log` 那样的定宽文本**：关键词是**用户自由输入**，
+  完全可能出现 `|`、`Keyword:  ` 这类字样，用正则从定宽文本里抠字段必然误判
+  （`unmatched_stats()` 现在就有这个毛病，只是还没被踩到）。JSONL 的字段边界由 JSON 保证。
+- **失败路径也记**：422 / 400 / 404 / 500 同样是一行——"查了什么但没查到"恰恰最该看。
+  **空参数值也记**（`"keyword": ""`）：只记非空值的话，看到一行 422 却不知道是哪个参数空的。
+- **`/health`、`/`、`/docs`、`/openapi.json` 不记**：会被探活与浏览器高频轮询，记了只会把真实查询淹没。
+- **不记请求体**：本服务入参都在 query 上，记 body 只有隐私面没有信息量。
+- **只回聚合、不回原文**：`/ops/api-log/stats` 不含 IP 列表与逐条原文（IP 属可识别信息，
+  聚合才是可外发的形态）；`/ops/api-log/search` 的返回行**已脱敏**，不含 IP 与 UA。
+- **可整体关闭**：`OFFICE_BUYER_API_LOG_ENABLED=0`。隐私要求高的部署直接关掉。
+
+| 变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `OFFICE_BUYER_API_LOG_ENABLED` | `1` | 是否记录 API 访问日志 |
+| `OFFICE_BUYER_API_LOG_NAME` | `api.log` | 日志文件名（放在 `OFFICE_BUYER_LOG_DIR` 下） |
+| `OFFICE_BUYER_API_LOG_MAX_BYTES` | `8388608`（8 MiB） | 单分片上限；比未命中日志大一档（它是逐次调用都写一行） |
+| `OFFICE_BUYER_API_LOG_BACKUP_COUNT` | `5` | 保留的历史分片数（最多约 48 MiB） |
+| `OFFICE_BUYER_API_LOG_VALUE_MAX_CHARS` | `200` | 单个值（关键词 / UA / Host）的落盘上限，超出截断 |
+
 ## 5. 配置项（环境变量，均有默认值）
 
 > 完整配置手册（含每个变量的取值取舍、四种部署方式的落地步骤、Nginx/systemd/Docker
@@ -292,6 +430,15 @@ unmatched.log  →  unmatched.log.1  →  unmatched.log.2  →  …  →  unmatc
 | `OFFICE_BUYER_UPSTREAM_MIN_INTERVAL` | `0.15` | 上游最小请求间隔（秒），防限流 |
 | `OFFICE_BUYER_MAX_RELATED_QUERIES` | `2` | 每次搜索最多附加的关联查询数 |
 | `OFFICE_BUYER_MAX_ITEMS_PER_QUERY` | `40` | 每条查询返回的商品上限（见下方说明） |
+| `OFFICE_BUYER_API_LOG_ENABLED` | `1` | 是否记录 API 访问日志（见 [第 4.3 节](#43-api-访问日志logsapilog回看用户查了什么)） |
+| `OFFICE_BUYER_API_LOG_MAX_BYTES` | `8388608` | API 日志单分片上限（字节） |
+| `OFFICE_BUYER_API_LOG_BACKUP_COUNT` | `5` | API 日志保留的历史分片数 |
+| `OFFICE_BUYER_PREVIEW_WIDTH` | `24` | 缺省缩略图边长（px）。24 是宿主限制的默认值，不是业务常量 |
+| `OFFICE_BUYER_PREVIEW_WIDTHS` | `24` | **允许**请求的边长白名单（逗号分隔）。其余取值一律 400 |
+| `OFFICE_BUYER_PREVIEW_TIMEOUT` | `3.0` | 单次缩略图探测超时（秒）。紧于上游超时：`detail` 的响应里有用户马上要点的链接 |
+| `OFFICE_BUYER_PREVIEW_CONCURRENCY` | `4` | 探测并发上限。**独立于上游信号量**，打太密会被当作爬虫封 |
+| `OFFICE_BUYER_PREVIEW_CACHE_TTL` | `600` | 探测结论的进程内缓存 TTL（秒），`0` 关闭。**只做优化，不承担正确性** |
+| `OFFICE_BUYER_PREVIEW_CACHE_MAX_ENTRIES` | `4096` | 缓存 LRU 上限（`picUrl` 取值空间等于上游全部商品，必须有上限） |
 | `OFFICE_BUYER_UPSTREAM_OPENID` 等 | 见 `config.py` | 上游鉴权参数 |
 
 > `OFFICE_BUYER_MAX_ITEMS_PER_QUERY` 不建议调低。上游把多渠道结果按相关度**交错**
@@ -465,7 +612,8 @@ uv run python -X utf8 tests/smoke_test.py
 ```
 
 覆盖内容：映射命中、未命中日志落盘与格式、纸品单价换算的保守性
-（含标题矛盾时判为 `ambiguous`）、详情专票/质保解析与 `goodsId` 回填、未授权渠道告警、
+（含标题矛盾时判为 `ambiguous`）、详情链接解析与缩略图探测（含"静默回原图"与
+"重定向不跟随"两条安全用例）与 `goodsId` 回填、未授权渠道告警、
 配件关键词的词序与规格标注、上游 5xx 重试降级、参数校验、映射热重载、代理头信任开关。
 
 连接真实服务器时：
@@ -484,7 +632,8 @@ uv run python ../skill/scripts/main.py search --keyword="A4 复印纸 70g"
 # 4. 鼓粉分离机型：应同时出现粉盒与硒鼓两条 consumable 查询
 uv run python ../skill/scripts/main.py search --keyword="兄弟 DCP-7180DN"
 
-# 5. 详情：应返回 buy_url / invoice / warranty，且 goodsId 等于传入的 id
+# 5. 详情：应返回 buy_url / preview，且 goodsId 等于传入的 id；
+#    preview 为 null 属正常（该行降级为纯文字），且**不应影响 buy_url**
 uv run python ../skill/scripts/main.py detail --source=2 --id=123456789
 
 # 6. 未命中统计

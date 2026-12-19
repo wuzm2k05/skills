@@ -411,21 +411,27 @@ class TestLogRotation:
     def test_read_returns_oldest_to_newest_across_slices(self, tmp_path: Path) -> None:
         """跨分片读取必须按时间顺序拼接，否则取尾部拿到的不是最近记录。
 
-        每行 10 字节、分片上限 200 字节：写到第 200 字节仍不滚动，下一行才触发，
-        因此每个分片恰容纳 20 行；3 个备份共 4 个分片，容量 80 行。写入 120 行
-        必然丢掉最旧的 40 行。
+        **字节数按实际算**，不要照抄"每行 10 字节"那种估算：``"line-000"`` 加换行是
+        **9 字节**。分片上限 200 字节时，写到 22 行（198 字节）再写第 23 行就触发滚动，
+        因此每个分片恰容纳 **22 行**。
+
+        写入 120 行 → 滚动 5 次（120 = 22×5 + 10）。只保留 3 个备份分片，
+        因此留存的是「最近 3 个满片 + 当前不满片」= 22×3 + 10 = **76 行**，
+        最旧的 44 行（line-000 ~ line-043）已被丢弃。
         """
         log = self._writer(tmp_path, max_bytes=200, backups=3)
         for i in range(120):
             log.append(f"line-{i:03d}")
 
         lines = log.read_lines()
-        assert len(lines) == 80  # 最旧的记录已被丢弃
-        assert lines[0] == "line-040"
+        assert len(lines) == 76  # 22×3 + 10：最旧的 44 行已被丢弃
+        assert lines[0] == "line-044"
         assert lines == sorted(lines)  # 字典序即写入顺序
         assert lines[-1] == "line-119"
         # 取尾部 N 条应恰为最近 N 条
         assert log.read_lines(limit=3) == ["line-117", "line-118", "line-119"]
+        # 恰好切换到「需要跨分片」的边界：当前分片只有 10 行，取 12 条必然跨片
+        assert log.read_lines(limit=12)[0] == "line-108"
 
     def test_lines_are_never_split(self, tmp_path: Path) -> None:
         """滚动必须按整行发生——不能出现读了半行的情况。"""

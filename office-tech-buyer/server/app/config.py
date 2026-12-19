@@ -77,10 +77,12 @@ class Settings:
 
     # ---- 服务自身 ----
     app_name: str = "office-tech-buyer-server"
+    #: 1.3.0：缩略图探测迁入服务端（`data.preview`）、`pic_url` 入参、
+    #: API 访问日志（`logs/api.log` + `/ops/api-log/*`）。
     #: 1.2.0：客户端响应不再回传任何上游原始信息与服务端运维数据
     #: （items[].commission / items[].idx、detail 的 raw_summary、search 的
     #: client_ip 与 log_line、unmatched 的 recent 与日志路径、502 的上游响应片段）
-    app_version: str = "1.2.0"
+    app_version: str = "1.3.0"
     host: str = field(default_factory=lambda: _str("HOST", "0.0.0.0"))
     port: int = field(default_factory=lambda: _int("PORT", 11443))
     api_prefix: str = "/api/v1"
@@ -106,6 +108,27 @@ class Settings:
     #: 保留的历史分片数；总占用上限约为 log_max_bytes * (log_backup_count + 1)
     log_backup_count: int = field(
         default_factory=lambda: _int("OFFICE_BUYER_LOG_BACKUP_COUNT", 5)
+    )
+
+    # ---- API 访问日志（记录每一次接口调用，供回头查看用户查了什么） ----
+    api_log_enabled: bool = field(
+        default_factory=lambda: _bool("OFFICE_BUYER_API_LOG_ENABLED", True)
+    )
+    api_log_name: str = field(
+        default_factory=lambda: _str("OFFICE_BUYER_API_LOG_NAME", "api.log")
+    )
+    #: API 日志分片上限。默认比未命中日志大一档（8 MiB / 5 片 = 最多约 48 MiB）：
+    #: 它是**逐次调用**都写一行，量级天然比只记未命中的 unmatched.log 大得多。
+    api_log_max_bytes: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_API_LOG_MAX_BYTES", 8 * 1024 * 1024)
+    )
+    api_log_backup_count: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_API_LOG_BACKUP_COUNT", 5)
+    )
+    #: 单个值（关键词 / UA / Host）落盘时的最大字符数，超出截断。
+    #: 关键词是用户自由输入，长度不可控，必须有界。
+    api_log_value_max_chars: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_API_LOG_VALUE_MAX_CHARS", 200)
     )
 
     # ---- 上游 maishou88 ----
@@ -208,6 +231,59 @@ class Settings:
         default_factory=lambda: _int("OFFICE_BUYER_DEFAULT_SHEETS_PER_PACK", 500)
     )
 
+    # ---- 商品缩略图（preview） ----
+    #: 缺省缩略图边长。**24 是宿主限制的默认值**（WorkBuddy 不支持行内 HTML，
+    #: 尺寸没法靠标签控制，只能让图片本身就是小的），不是业务常量；能自己控尺寸的
+    #: 宿主可以按请求传 ``preview_width``。
+    preview_width: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_PREVIEW_WIDTH", 24)
+    )
+    #: ``preview_width`` 的允许取值。只放**已实测**的尺寸，其余一律 400：
+    #: 这个参数是可被调用方控制的维度，放开就等于把缓存基数与出口流量放大。
+    #: 24 已在生产 CDN 上实测（295 条候选，通过率 97.3%）；更大尺寸尚未实测，
+    #: 需要时再逐个验证后加进来。
+    preview_widths: list[int] = field(
+        default_factory=lambda: [
+            int(item)
+            for item in _list("OFFICE_BUYER_PREVIEW_WIDTHS", ("24",))
+            # 三个条件缺一不可，别简化成 ``item.isdigit()``：
+            #   * ``isdigit()`` 对 Unicode 数字返回 True，但 ``int()`` 未必收得下——
+            #     实测 ``"²".isdigit()`` 为 True 而 ``int("²")`` 抛 ValueError，
+            #     于是这个**默认值求值**会直接把服务启动搞崩；
+            #   * ``isascii()`` 先挡掉 ``²`` ``٣`` ``１２`` 这类；
+            #   * ``> 0`` 挡掉 ``0``——它不会崩，但会让 ``preview_width=0`` 变成合法值，
+            #     而 ``_dims_ok`` 对 (0,0) 恒为 False，等于把所有图都判失败。
+            if item.strip().isascii() and item.strip().isdigit() and int(item.strip()) > 0
+        ]
+    )
+    #: 单次探测的超时。比上游超时紧得多：``detail`` 的响应里装着用户马上要点的
+    #: ``buy_url``，不能为了一张缩略图再等十几秒。超时即降级为纯文字。
+    preview_timeout: float = field(
+        default_factory=lambda: _float("OFFICE_BUYER_PREVIEW_TIMEOUT", 3.0)
+    )
+    #: 探测并发上限。**独立于上游信号量**：CDN 是另一条出口，打太密会被当爬虫封，
+    #: 届时所有渠道的图都会变成"取不到"，且看起来和"该 CDN 不支持"一模一样。
+    preview_concurrency: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_PREVIEW_CONCURRENCY", 4)
+    )
+    #: 探测结论的进程内缓存 TTL（秒）。**只做优化，不承担正确性**：丢了/重启了
+    #: 只是重探。刻意取短（默认 10 分钟）——长 TTL 会把运维结论固化：我们后来补了
+    #: 某个 CDN 的规则、或对方换了认的参数，都不会生效。`0` 关闭缓存。
+    preview_cache_ttl: float = field(
+        default_factory=lambda: _float("OFFICE_BUYER_PREVIEW_CACHE_TTL", 600.0)
+    )
+    #: 缓存条目上限（LRU）。没有上限就是内存无界增长：``picUrl`` 的取值空间
+    #: 等于上游全部商品。
+    preview_cache_max_entries: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_PREVIEW_CACHE_MAX_ENTRIES", 4096)
+    )
+    #: **瞬时故障**（timeout / http_error）的缓存 TTL（秒）。比 ``preview_cache_ttl``
+    #: 短得多：CDN 偶发抖动不该让这个商品在 10 分钟里一直没图。确定性失败
+    #: （no_rule / size_mismatch / unreadable）仍用 ``preview_cache_ttl``。
+    preview_cache_transient_ttl: float = field(
+        default_factory=lambda: _float("OFFICE_BUYER_PREVIEW_CACHE_TRANSIENT_TTL", 20.0)
+    )
+
     # ---- LLM 智能化运维 ----
     llm_enabled: bool = field(
         default_factory=lambda: _bool("OFFICE_BUYER_LLM_ENABLED", False)
@@ -229,6 +305,10 @@ class Settings:
     @property
     def unmatched_log(self) -> Path:
         return self.log_dir / self.unmatched_log_name
+
+    @property
+    def api_log(self) -> Path:
+        return self.log_dir / self.api_log_name
 
     @property
     def unmatched_keyword_max_chars(self) -> int:

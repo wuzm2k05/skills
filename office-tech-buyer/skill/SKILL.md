@@ -95,14 +95,27 @@ uv run scripts/main.py search --source=2 --keyword='奔图 P2200' --page=2
 ### 查询购买详情
 
 ```shell
-uv run scripts/main.py detail --source={source} --id={goodsId}
+uv run scripts/main.py detail --source={source} --id={goodsId} --pic-url='{该行的 picUrl}'
 ```
 
-解析注意：`detail` 返回的 JSON 中，`data.buy_url`（购买链接）与 `data.coupon_code`（淘口令）是核心字段。必须读取完整输出，严禁用 `tail` 或管道截断，否则可能导致链接遗失。
+`--pic-url` **务必传**：把该行在 `search` 结果里 `items[].picUrl` 的值原样带过来，
+它是云端构造缩略图的输入。实测**京东**的详情接口未授权（上游返回 `data: null`），
+这类渠道只靠云端自己拿不到图片地址，不传该行就没有缩略图。
+
+它故意**不是必填**——漏传只应让那一行没有图片，绝不能连购买链接一起失败。云端会把它
+当**不可信输入**过白名单与校验，不合格一律降级为纯文字；客户端不需要也不应该自己处理
+这个 URL。
+
+解析注意：`detail` 返回的 JSON 中，`data.buy_url`（购买链接）、`data.coupon_code`
+（淘口令）与 `data.preview`（缩略图）是核心字段。必须读取完整输出，严禁用 `tail`
+或管道截断，否则可能导致链接遗失。
 
 `data.goodsId` 是**回填的调用参数**（上游自己返回的 id 常与请求值不同，不要用它去二次查询）。
 
 `data.invoice` / `data.warranty` 与顶层 `invoice_data_available: false` 在当前数据源下没有任何意义，绝对不要使用。
+
+`data.pic_url` **不下发**——原图地址只是"构造缩略图地址"的原料，这件事由服务端在 `detail`
+内完成（`data.preview`），所以原图地址不再外传，也就没有"退回原图"这个选项了。
 
 ### 查询配套耗材（品牌 + 产品名 + 耗材类别词，**不带型号**）
 
@@ -149,20 +162,18 @@ uv run scripts/main.py search --source=0 --keyword='戴尔 服务器 硬盘托�
 uv run scripts/main.py unmatched
 ```
 
-### 商品缩略图（渲染表格前跑）
+### 商品缩略图（随 detail 返回，无需本地处理）
 
-WorkBuddy 不支持行内 HTML，缩略图只能靠 URL 变形参数让 CDN 现算。本脚本按各平台
-CDN 规则构造 24px 缩略图地址，并**逐条读图片头校验真实像素**（HTTP 200 不等于小图：
-有的 CDN 遇到不认识的参数会静默返回原图）：
+缩略图**不是**客户端的事：`detail` 返回的 `data.preview` 就是**已经逐条校验过**的
+缩略图地址（`{"url": ..., "width": 24}`），直接写进表格即可：
 
-```shell
-uv run scripts/thumb.py --url '<picUrl1>' --url '<picUrl2>' --url '<picUrl3>'
-cat pic_urls.json | uv run scripts/thumb.py --stdin     # JSON 数组或每行一个
+```
+| ![商品名](preview.url) | [查看详情](buy_url) | … |
 ```
 
-产物 JSON 的 `results` 以原 `picUrl` 为键：`ok: true` 的行用它的 `thumb_url` 写
-`![商品名](thumb_url)`；`ok: false` 的行**不放图、降级为纯文字**（`reason` 会说明
-是 `no_rule` 还是 `size_mismatch`）。**严禁用未经校验的原图地址**。
+`data.preview` 为 `null` 时，**该行不放图片、降级为纯文字**（`warnings` 会说明原因
+枚举）。`data.preview` 是 **best-effort** 字段，同一 `goodsId` 两次调用可能不同（它
+依赖一次可能超时或被 CDN 拦掉的外部探测），不要缓存、不要断言。
 
 ### 交付前自检（强制）
 
@@ -199,11 +210,9 @@ export OFFICE_BUYER_SERVER_URL='http://localhost:11443'
 - **【购买链接】紧随【预览】列，不得放在最后一列**：列序固定为
   `预览 | 购买链接 | 平台 | 店铺类型 | 价格 | 核心特征/备注`。
   表格一宽，最后一列最先被截在可视区外，用户就点不到链接了；把最长的备注列放最后。
-- **缩略图必须先构造+校验**：WorkBuddy **不支持行内 HTML**，尺寸没法靠标签写死，
-  只能让图片本身就是小的。用 `scripts/thumb.py` 按各平台 CDN 规则改 `picUrl`，
-  **只有它返回 `ok: true` 的 `thumb_url` 才允许写进表格**：
-  `![商品名](thumb_url)`。`ok: false` 的行**不放图片、降级为纯文字**，
-  **严禁退回原 `picUrl`**（原图常为 800×800，会把表格撑成一屏高）。
+- **缩略图来自 `detail`，不在本地构造**：`detail` 的 `data.preview` 是已校验过的
+  24px 地址（`{"url": ..., "width": 24}`），直接写 `![商品名](url)`；为 `null` 时
+  **该行降级为纯文字**，**不许退回原图**。
   详见 `references/answer-rules.md` 第 2.0 节。
 - **规格澄清逻辑**：如果响应中包含 `clarify_questions`，必须先以友好方式向用户询问这些问题，然后再根据用户选择进行二次比价。
 - **区分供应类型**：原装与第三方兼容耗材必须分栏或分行展示，不得混价比较。
@@ -213,11 +222,8 @@ export OFFICE_BUYER_SERVER_URL='http://localhost:11443'
 
 ## 关于脚本
 
-本技能提供的脚本不会写入本地文件，可放心使用。`scripts/main.py` 仅作为客户端请求云端服务，
-以及由云端转请求三方比价平台的商品与价格数据；`scripts/check_answer.py`
-是纯本地的格式自检器，只读取你传给它的回答文本（`--text` / stdin）或你指定的文件
-（`--file`），不发起任何网络请求。
+本技能提供的脚本**不会发起任何网络请求**：`scripts/main.py` 只是把请求转发到云端
+服务，`scripts/check_answer.py` 是纯本地的格式自检器，只读取你传给它的回答文本
+（`--text` / stdin）或你指定的文件（`--file`）。
 
-`scripts/thumb.py` 是唯一的例外：它**会**向各平台 CDN 发请求——但只到图片 CDN，
-只为校验缩略图是否真的缩到了 24px，且一律带 `Range: bytes=0-65535`，最多读前 64KB。
-它不访问云端比价服务，也不上传任何数据。
+商品缩略图也不再需要本地处理——它随 `detail` 的 `data.preview` 返回（见上）。

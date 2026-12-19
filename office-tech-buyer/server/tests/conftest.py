@@ -7,7 +7,10 @@
 from __future__ import annotations
 
 import json
+import struct
 import sys
+import zlib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
@@ -22,8 +25,121 @@ if str(SERVER_DIR) not in sys.path:
 from app.config import settings  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services.maishou88 import maishou  # noqa: E402
+from app.services.preview import preview_probe  # noqa: E402
 
 PLATFORMS = {1: "淘宝/天猫", 2: "京东", 3: "拼多多"}
+
+
+# --------------------------------------------------------------------------- #
+# 造一张真 PNG（只依赖标准库），用于缩略图探测的假 CDN
+# --------------------------------------------------------------------------- #
+def make_png(width: int, height: int) -> bytes:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+PNG_24 = make_png(24, 24)
+PNG_48 = make_png(48, 48)
+#: 800×800 的"静默回原图"样本，用于验证 size_mismatch
+PNG_800 = make_png(800, 800)
+
+#: 与 ``preview.MAX_BYTES`` 对齐（conftest 不 import 被测模块的常量，避免耦合，
+#: 但一旦两处不一致，构造出的样本就测不到想测的分支，所以这里写明来源）
+PREVIEW_MAX_BYTES = 32768
+
+
+def webp_vp8(width: int, height: int, *, scale_bits: int = 0, bad_start_code: bool = False) -> bytes:
+    """造一段**有损 WebP**（``VP8 `` chunk）的头部，用于验证宽高解析。
+
+    有损 WebP 的尺寸藏在 VP8 关键帧头里，字节位置是**绝对的**（RFC 6386 §9.1）：
+
+    ====================  ==============================================
+    ``data[20:23]``       3 字节帧标签（frame tag）
+    ``data[23:26]``       起始码 ``\\x9d\\x01\\x2a``
+    ``data[26:28]``       小端 16 位宽（低 14 位有效）
+    ``data[28:30]``       小端 16 位高（低 14 位有效）
+    ====================  ==============================================
+
+    所以容器前缀必须是 ``RIFF`` + size + ``WEBP`` + ``VP8 `` + chunk-size = **20 字节**，
+    尺寸字段才会落在解析器读的那两个位置。不掩高 2 位就会把 24×24 读成
+    49176×24 之类（实测），把一张合格缩略图误判为 ``size_mismatch``。
+
+    ``bad_start_code=True`` 时故意写错起始码——那种字节流不是合法 VP8 头，
+    解析器应当拒绝（返回 ``None`` → ``unreadable``），而不是硬读出个尺寸来。
+    """
+    frame_tag = b"\x00\x00\x00"
+    start = b"\x00\x00\x00" if bad_start_code else b"\x9d\x01\x2a"
+    raw_w = (scale_bits << 14) | width
+    raw_h = (scale_bits << 14) | height
+    chunk_data = frame_tag + start + struct.pack("<HH", raw_w, raw_h) + b"\x00" * 4
+    body = b"WEBP" + b"VP8 " + struct.pack("<I", len(chunk_data)) + chunk_data
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+#: 白名单内的假 CDN 主机。``example.com`` 不在白名单里，用它做测试的话
+#: 缩略图探测会恒定走 no_rule 分支、等于没测（见 preview.py 的 host 白名单）。
+CDN_HOST = "img.alicdn.com"
+
+
+def make_preview_handler() -> Callable[[httpx.Request], Any]:
+    """假 CDN：按路径返回不同尺寸的图，覆盖通过/尺寸不符/重定向/坏字节四种结果。
+
+    路径里带下列子串即触发对应行为（``detail`` 的 ``pic_url`` 直接用它构造）：
+
+    ==================  ====================================================
+    ``redirect``        302 → ``169.254.169.254``（必须判 redirect 且**不跟随**）
+    ``origin800``       800×800（模拟"CDN 静默回原图"）
+    ``garbage``         非图片字节（模拟登录页/错误页）
+    ``48x48``           48×48（走进"更大的 width"分支时用）
+    ``vp8scaled``       带 scale 标志位的 24×24 有损 WebP（回归 `& 0x3FFF`）
+    ``vp8bad``          起始码不对的伪 VP8 头（应判 unreadable）
+    ``hugebytes``       24×24 但字节数超 ``MAX_BYTES``（应判 too_large）
+    ==================  ====================================================
+    """
+    redirects: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "redirect" in path:
+            redirects.append(str(request.url))
+            return httpx.Response(
+                302, headers={"Location": "http://169.254.169.254/latest/meta-data/"}
+            )
+        if "origin800" in path:
+            return httpx.Response(200, content=PNG_800, headers={"content-type": "image/png"})
+        if "garbage" in path:
+            return httpx.Response(200, content=b"not an image", headers={"content-type": "text/plain"})
+        if "vp8bad" in path:
+            return httpx.Response(200, content=webp_vp8(24, 24, bad_start_code=True),
+                                  headers={"content-type": "image/webp"})
+        if "vp8scaled" in path:
+            return httpx.Response(200, content=webp_vp8(24, 24, scale_bits=0b11),
+                                  headers={"content-type": "image/webp"})
+        if "hugebytes" in path:
+            # 真 24×24 头 + 大量填充，让总字节数超过 MAX_BYTES（校验必须先拦字节数）
+            padding = b"\x00" * (PREVIEW_MAX_BYTES + 1024)
+            return httpx.Response(200, content=make_png(24, 24) + padding,
+                                  headers={"content-type": "image/png"})
+        if "48x48" in path:
+            # 走"更大的尺寸"分支时返回 48×48
+            return httpx.Response(200, content=PNG_48, headers={"content-type": "image/png"})
+        return httpx.Response(200, content=PNG_24, headers={"content-type": "image/png"})
+
+    handler.redirects = redirects  # type: ignore[attr-defined]
+    return handler
+
 
 
 # --------------------------------------------------------------------------- #
@@ -61,7 +177,9 @@ def search_payload(keyword: str, source: int, page: int) -> dict:
                 "couponPrice": None,
                 "commission": 12.5,
                 "monthSales": 3000 + idx,
-                "picUrl": "https://example.com/p.jpg",
+                # 必须在 host 白名单里（见 CDN_HOST 的说明）：用 example.com 会让
+                # 缩略图探测恒定 no_rule，新逻辑等于没测。
+                "picUrl": f"https://{CDN_HOST}/bao/uploaded/i{idx}/sample.jpg",
             }
         )
     return {"code": 200, "message": "ok", "data": rows}
@@ -70,6 +188,10 @@ def search_payload(keyword: str, source: int, page: int) -> dict:
 #: 详情响应里刻意放一个**不同于请求参数**的 goodsId：上游会把天猫/京东的
 #: goodsId 重映射成内部值（实测 12 次里 8 次变异），而 clean_detail 必须回填
 #: 调用方传入的那个 id，否则客户端拿它再去查详情就会查错商品。
+#:
+#: ``picUrl`` 刻意**带上请求的 goodsId**：缩略图探测是拿这条 picUrl 去构造候选地址的，
+#: 只有让它随 id 变化，测试才能用不同 id 驱动探测走到不同分支
+#: （正常 / origin800 / redirect / garbage）。真实上游也是每个商品一条独立图片地址。
 DETAIL_DATA = {
     "goodsId": "9999999999",
     "title": "惠普 M126a 多功能一体机 支持增值税专用发票 全国联保 1年上门服务",
@@ -77,8 +199,15 @@ DETAIL_DATA = {
     "originalPrice": 1299,
     "actualPrice": 1099,
     "monthSales": 5000,
-    "picUrl": "https://example.com/p.jpg",
 }
+
+
+def detail_payload(goods_id: str) -> dict[str, Any]:
+    """按 goodsId 生成详情响应；``goodsId`` 字段仍是上游自己的值（回填由 clean_detail 负责）。"""
+    payload = dict(DETAIL_DATA)
+    payload["picUrl"] = f"https://{CDN_HOST}/bao/uploaded/i1/{goods_id}.jpg"
+    return payload
+
 
 
 def make_handler(*, search_fail_times: int = 0) -> Callable[[httpx.Request], Any]:
@@ -102,7 +231,16 @@ def make_handler(*, search_fail_times: int = 0) -> Callable[[httpx.Request], Any
                 headers={"content-type": "application/json"},
             )
         if "goods/detail" in url:
-            return httpx.Response(200, json={"code": 200, "data": DETAIL_DATA})
+            payload = json.loads(request.content.decode("utf-8"))
+            # id 以 ``jd`` 开头：模拟**详情接口未授权**的真实情况（上游返回 data 为 null）。
+            # 实测京东就是这样（``code 202 jd未授权``），服务端因此只能靠调用方回传的
+            # ``pic_url`` 拿到图片地址。真实数据里 source=2 恒为此状态，但这里按 id
+            # 区分是为了让其它用例仍能覆盖 clean_detail 的字段解析。
+            if str(payload["goodsId"]).startswith("jd"):
+                return httpx.Response(
+                    200, json={"status": "error", "code": 202, "message": "jd未授权", "data": None}
+                )
+            return httpx.Response(200, json={"code": 200, "data": detail_payload(payload["goodsId"])})
         if "share/getTargetUrl" in url:
             payload = json.loads(request.content.decode("utf-8"))
             if int(payload["sourceType"]) == 3:
@@ -127,11 +265,14 @@ def make_handler(*, search_fail_times: int = 0) -> Callable[[httpx.Request], Any
 # 夹具
 # --------------------------------------------------------------------------- #
 @pytest.fixture(autouse=True)
-def clean_unmatched_log() -> None:
+def clean_unmatched_log(tmp_path_factory) -> None:
     """每条用例前清空未命中日志（含滚动分片），避免相互干扰。
 
     日志写入器是进程内单例，配置被 ``monkeypatch`` 改过的用例会换到新实例，
     但已写入的分片分属于不同实例，只有按文件名清理才能保证互不污染。
+
+    **API 访问日志同样隔离**（见 ``isolate_api_log``）：否则跑一次测试套件就会往
+    真实的 ``server/logs/api.log`` 里灌进几百行测试流量，把线上日志搅浑。
     """
     settings.log_dir.mkdir(parents=True, exist_ok=True)
     for stale in settings.log_dir.glob(f"{settings.unmatched_log.name}*"):
@@ -139,6 +280,29 @@ def clean_unmatched_log() -> None:
     yield
     for stale in settings.log_dir.glob(f"{settings.unmatched_log.name}*"):
         stale.unlink()
+
+
+@pytest.fixture(autouse=True)
+def isolate_api_log(tmp_path: Path) -> None:
+    """把 API 访问日志指到临时目录，**不碰真实 logs/api.log**。
+
+    中间件与写入器都从模块级 ``settings`` 取值，所以两处都要替换（与
+    ``test_api_log.patch_settings`` 同一手法）。``Settings`` 是 frozen dataclass，
+    只能整对象替换，不能在原位改字段。
+    """
+    from app import main as app_main
+    from app.services import api_log as api_log_module
+
+    original_main = app_main.settings
+    original_api_log = api_log_module.settings
+    patched = replace(settings, log_dir=tmp_path)
+    app_main.settings = patched
+    api_log_module.settings = patched
+    api_log_module.reset_api_log()
+    yield
+    app_main.settings = original_main
+    api_log_module.settings = original_api_log
+    api_log_module.reset_api_log()
 
 
 @pytest_asyncio.fixture
@@ -152,17 +316,35 @@ async def install_upstream() -> AsyncIterator[Callable[..., None]]:
             timeout=httpx.Timeout(5.0),
             transport=httpx.MockTransport(make_handler(search_fail_times=search_fail_times)),
         )
+        # 缩略图探测器是**另一条出口**（CDN），单独打桩；它绝不该复用上游 client
+        # （那个是 follow_redirects=True，复用等于把重定向防护打开）。
+        await preview_probe.startup()
+        preview_probe.cache_clear()
+        preview_probe._client = httpx.AsyncClient(  # noqa: SLF001
+            timeout=httpx.Timeout(5.0),
+            follow_redirects=False,
+            transport=httpx.MockTransport(make_preview_handler()),
+        )
 
     await install()
     try:
         yield install
     finally:
+        await preview_probe.shutdown()
         await maishou.shutdown()
 
 
 @pytest_asyncio.fixture
 async def api(install_upstream) -> AsyncIterator[httpx.AsyncClient]:
     """指向 ASGI 应用的测试客户端。"""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+
+
+@pytest_asyncio.fixture
+async def api_from_cache(install_upstream) -> AsyncIterator[httpx.AsyncClient]:
+    """同上，但**共享**一个探测缓存：用于验证"缓存命中不会改变结论"。"""
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client

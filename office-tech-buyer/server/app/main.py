@@ -3,20 +3,21 @@
 启动方式::
 
     # 开发
-    uv run uvicorn app.main:app --host 0.0.0.0 --port 8446 --reload
+    uv run uvicorn app.main:app --host 0.0.0.0 --port 11443 --reload
 
     # 或直接运行
     uv run python -m app.main
 
-端口默认 8446，由 ``PORT`` 环境变量覆盖。
+端口默认 11443（见 ``config.py`` 的 ``Settings.port``），由 ``PORT`` 环境变量覆盖。
 
 云端部署时建议置于 Nginx / SLB 之后，并开启 ``OFFICE_BUYER_TRUST_FORWARDED_FOR=1``，
-以便未命中日志记录到真实客户端 IP。
+以便未命中日志与 API 访问日志记录到真实客户端 IP。
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
@@ -26,8 +27,10 @@ from fastapi.responses import JSONResponse
 
 from .api.v1 import router as v1_router
 from .config import SOURCE_NAMES, settings
+from .services import api_log
 from .services import category_engine as engine
 from .services.maishou88 import UpstreamError, maishou
+from .services.preview import preview_probe
 
 logging.basicConfig(
     level=logging.INFO,
@@ -49,12 +52,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         len(engine.TABLES.paper_spec),
     )
     logger.info("未命中日志：%s", settings.unmatched_log)
+    if settings.api_log_enabled:
+        logger.info("API 访问日志：%s", settings.api_log)
+    else:
+        logger.info("API 访问日志：已关闭（OFFICE_BUYER_API_LOG_ENABLED=0）")
     await maishou.startup()
+    await preview_probe.startup()
     try:
         yield
     finally:
+        await preview_probe.shutdown()
         await maishou.shutdown()
-        logger.info("上游连接已关闭")
+        logger.info("上游连接与缩略图探测器已关闭")
 
 
 app = FastAPI(
@@ -72,12 +81,71 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
-    allow_credentials=True,
+    # ``allow_origins=["*"] + allow_credentials=True`` 违反 CORS 规范：Starlette 会
+    # 回显请求的 Origin 并允许携带凭据，等于对任意站点开放带凭据的跨域访问。
+    # 本服务的调用方是脚本与宿主后端（不用 Cookie / 不带凭据），所以默认关掉。
+    # 真需要带凭据时请**同时**把 ``OFFICE_BUYER_CORS_ORIGINS`` 收窄成显式白名单。
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 app.include_router(v1_router, prefix=settings.api_prefix)
+
+
+# --------------------------------------------------------------------------- #
+# API 访问日志中间件
+# --------------------------------------------------------------------------- #
+#: 不记日志的路径（健康检查、文档、静态资源会被高频轮询，记了只会淹没真实查询）
+_LOG_SKIP_PATHS = frozenset({"/", "/health", "/docs", "/redoc", "/openapi.json", "/favicon.ico"})
+
+
+@app.middleware("http")
+async def api_access_log(request: Request, call_next: Any) -> Any:
+    """把每一次 API 调用写成一行 JSON（``logs/api.log``），便于回头查看用户查了什么。
+
+    几个刻意的取舍：
+
+    - **只记查询参数，不记请求体**：本服务的入参都在 query 上（``search`` /
+      ``detail`` 都是 GET），记 body 只会带来隐私面而没有信息量。
+    - **``/health``、``/docs`` 等跳过**：它们会被探活与浏览器高频轮询，记了等于噪声。
+    - **统一在中间件里测耗时**：``search`` 内部是并发多查询、``detail`` 还带缩略图
+      探测，只有在这一层才能量到用户真正感知的时长。
+    - **路由可以补充字段**：在中间件结束前把 ``request.state.api_log`` 交给它
+      （例如 ``matched`` / ``count`` / ``queries``），中间件负责合并且**一个字段
+      都不少地**记下来。
+    - **失败也要记**：上游异常、参数校验失败同样是一行（``status`` 能区分），
+      否则"用户查了什么但没查到"恰恰是最该看的部分。异常路径统一记 500。
+    - **日志自身的异常一律吞掉**：监控不能成为故障源。
+    """
+    if not settings.api_log_enabled or request.url.path in _LOG_SKIP_PATHS:
+        return await call_next(request)
+
+    started = time.monotonic()
+    try:
+        response = await call_next(request)
+        status = response.status_code
+    except Exception:
+        elapsed = (time.monotonic() - started) * 1000
+        _write(request, status=500, elapsed=elapsed)
+        raise
+
+    elapsed = (time.monotonic() - started) * 1000
+    _write(request, status=status, elapsed=elapsed)
+    return response
+
+
+def _write(request: Request, *, status: int, elapsed: float) -> None:
+    extra = getattr(request.state, "api_log", None)
+    try:
+        api_log.record(
+            request,
+            status=status,
+            duration_ms=elapsed,
+            extra=extra if isinstance(extra, dict) else None,
+        )
+    except Exception:  # noqa: BLE001 — 监控绝不能影响请求
+        logger.exception("写 API 访问日志失败")
 
 
 # --------------------------------------------------------------------------- #
@@ -134,6 +202,8 @@ async def root() -> dict[str, Any]:
             f"{settings.api_prefix}/consumable/unmatched",
             f"{settings.api_prefix}/consumable/reload",
             f"{settings.api_prefix}/consumable/llm-update",
+            f"{settings.api_prefix}/ops/api-log/stats",
+            f"{settings.api_prefix}/ops/api-log/search?q=惠普",
         ],
         "sources": SOURCE_NAMES,
     }
@@ -144,6 +214,7 @@ async def health() -> dict[str, Any]:
     engine.TABLES.load()
     log = engine.unmatched_log()
     slices = [str(p) for p in log.existing_paths()]
+    api_slices = [str(p) for p in api_log.api_log_writer().existing_paths()]
     return {
         "status": "ok",
         "version": settings.app_version,
@@ -158,6 +229,16 @@ async def health() -> dict[str, Any]:
             "max_bytes": settings.log_max_bytes,
             "backup_count": settings.log_backup_count,
             "slices": slices,
+        },
+        "api_log": {
+            "enabled": settings.api_log_enabled,
+            "path": str(settings.api_log),
+            "exists": settings.api_log.exists(),
+            "max_bytes": settings.api_log_max_bytes,
+            "backup_count": settings.api_log_backup_count,
+            "slices": api_slices,
+            # 顺带给一行样例格式：便于运维直接知道「怎么读这个文件」
+            "format": "jsonl: {ts, method, path, ip, status, ms, params, ua?, host?, ...}",
         },
     }
 

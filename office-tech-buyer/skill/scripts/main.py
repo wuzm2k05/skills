@@ -198,6 +198,16 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="渠道来源，必须与 search 结果中的 source 一致",
     )
+    detail_parser.add_argument(
+        "--pic-url",
+        default=None,
+        help=(
+            "该行 search 结果里的 items[].picUrl，原样传入。它是云端构造缩略图的输入"
+            "（部分渠道的详情接口未授权、拿不到图片地址，不传这些渠道就没有缩略图）。"
+            "**务必传**，但故意不是必填：漏传只应让该行没有图片，绝不能连购买链接一起失败。"
+            "云端会把它当不可信输入过白名单校验，本地不要做任何处理。"
+        ),
+    )
 
     sub.add_parser("unmatched", help="查看云端未命中关键词日志统计（运维用）")
 
@@ -211,7 +221,15 @@ def dispatch(args: argparse.Namespace) -> dict:
             {"keyword": args.keyword, "source": str(args.source), "page": str(args.page)},
         )
     if args.command == "detail":
-        return request("/detail", {"id": args.id, "source": str(args.source)})
+        return request(
+            "/detail",
+            {
+                "id": args.id,
+                "source": str(args.source),
+                # 云端据此构造并校验缩略图；它不是客户端的业务字段，只是原样转发
+                "pic_url": args.pic_url,
+            },
+        )
     if args.command == "unmatched":
         return request("/consumable/unmatched", {"limit": "200"})
     return {

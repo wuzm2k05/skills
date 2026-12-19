@@ -351,7 +351,7 @@ class MappingTables:
         except FileNotFoundError:
             return {}
         except json.JSONDecodeError as exc:  # 数据文件写坏时不应拖垮服务
-            print(f"[category_engine] 解析失败 {path}: {exc}")
+            logger.warning("[category_engine] 解析失败 %s: %s", path, exc)
             return {}
         # 剔除 _meta 描述块
         return {k: v for k, v in raw.items() if not k.startswith("_") and isinstance(v, dict)}
@@ -714,22 +714,53 @@ class SizeRotatingLog:
         """按「先旧后新」的顺序读取当前分片与历史分片。
 
         滚动后新记录落在 ``path``、旧记录在编号更大的分片里，因此拼接顺序是
-        ``.N … .1, path``，这样调用方取尾部即可得到最近记录。
+        ``.N … .1, path``；**取尾部才是最近记录**（``limit`` 的实现就是取尾
+        ``lines[-limit:]``）。
+
+        ``limit`` 给定时**从最新分片倒着读、凑满即停**，不会先把全部历史分片
+        （默认最多 6 × 8 MiB = 48 MiB）读进内存再切片——否则这个参数起不到任何
+        内存保护作用。
+
+        返回顺序仍是「先旧后新」：倒着收集后再反转，保证调用方取尾部的语义不变。
         """
+        if limit is not None and limit > 0:
+            return self._read_tail(limit)
+
         chunks: list[list[str]] = []
         for path in reversed(self.all_paths()):  # 最旧的分片排在最前
-            if not path.exists():
-                continue
-            try:
-                with path.open("r", encoding="utf-8", errors="replace") as fp:
-                    chunks.append([line.rstrip("\n") for line in fp if line.strip()])
-            except OSError as exc:
-                print(f"[category_engine] 读取未命中日志失败 {path}: {exc}")
+            chunk = self._read_one(path)
+            if chunk:
+                chunks.append(chunk)
+        return [line for chunk in chunks for line in chunk]
 
-        lines = [line for chunk in chunks for line in chunk]
-        if limit is not None and limit > 0:
-            return lines[-limit:]
-        return lines
+    def _read_one(self, path: Path) -> list[str]:
+        """读一个分片的全部非空行；文件缺失/不可读一律当作「暂无日志」。"""
+        if not path.exists():
+            return []
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fp:
+                return [line.rstrip("\n") for line in fp if line.strip()]
+        except OSError as exc:
+            logger.warning("[category_engine] 读取日志失败 %s: %s", path, exc)
+            return []
+
+    def _read_tail(self, limit: int) -> list[str]:
+        """从最新分片倒序读取，凑满 ``limit`` 行即停止。
+
+        ``all_paths()`` 是「当前分片 + 历史分片，从新到旧」，正好可以直接顺着走：
+        读到够数就停，因此最坏情况下也只需读完「够 ``limit`` 行的那几个分片」。
+        """
+        collected: list[str] = []
+        for path in self.all_paths():  # 从新到旧
+            if len(collected) >= limit:
+                break
+            chunk = self._read_one(path)
+            if not chunk:
+                continue
+            # 单个分片内也是「先旧后新」，要的是它的尾部（最新的）
+            need = limit - len(collected)
+            collected = chunk[-need:] + collected
+        return collected
 
     def all_paths(self) -> list[Path]:
         """当前分片 + 全部历史分片，从新到旧。"""
@@ -777,17 +808,27 @@ def log_unmatched(keyword: str, client_ip: str = "-", extra: str = "") -> str:
 
     关键词按原文记录（不做归一化，便于按用户真实说法补齐映射表），但会截断到
     ``settings.unmatched_keyword_max_chars`` 个字符，保证单行大小有界。
+
+    **换行必须清洗**：关键词是用户自由输入，里面若带 ``\\n``（或 ``\\r``），不只是
+    把一行日志劈成两半——第二行会以 ``[时间戳] [UNMATCHED] `` 开头，看起来像一条
+    完整的记录（日志注入）。所以先把 ``\\r``/``\\n`` 替换成可见的 ``\\u23ce``。
+    注：API 日志（``api_log.py``）走 JSONL，``json.dumps`` 天然转义换行，不受此影响。
     """
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    shown = keyword or ""
+    shown = _sanitize_log_value(keyword or "")
     limit = settings.unmatched_keyword_max_chars
     if limit > 0 and len(shown) > limit:
         shown = shown[:limit] + "…(截断)"
-    line = f"[{timestamp}] [UNMATCHED] Keyword: {shown} | IP: {client_ip}"
+    line = f"[{timestamp}] [UNMATCHED] Keyword: {shown} | IP: {_sanitize_log_value(client_ip)}"
     if extra:
-        line += f" | {extra}"
+        line += f" | {_sanitize_log_value(extra)}"
     unmatched_log().append(line)
     return line
+
+
+def _sanitize_log_value(value: str) -> str:
+    """把值里的换行/回车换成可见字符，保证一条记录只占一行。"""
+    return value.replace("\r", "⏎").replace("\n", "⏎")
 
 
 def read_unmatched(limit: int = 200) -> list[str]:
@@ -799,13 +840,30 @@ def unmatched_stats() -> dict[str, Any]:
     """统计未命中日志：总条数 + Top 关键词，用于评估映射表缺口。
 
     统计范围包含全部历史分片，因此映射表补齐的效果不会被滚动记录吃掉。
+
+    **解析不能靠非贪婪正则**。行是定宽的 ``[ts] [UNMATCHED] Keyword: <词> | IP: <ip>``，
+    而 ``<词>`` 是**用户自由输入**，里面完全可能出现 ``| IP:`` 或 ``Keyword:`` 字样。
+    原来的 ``Keyword:\\s*(.*?)\\s*\\|\\s*IP:`` 会在第一个 ``| IP:`` 处收手，把
+    ``HP | IP: 1.2.3.4`` 读成 ``HP``。
+
+    正确做法是利用「我们拼的前缀在最前、我们拼的后缀在最后」：
+    前缀用 ``find``（第一个），后缀用 ``rfind``（最后一个），中间全部属于关键词。
     """
     lines = read_unmatched(limit=0)
     counter: dict[str, int] = {}
+    prefix = "[UNMATCHED] Keyword: "
+    suffix = " | IP: "
     for line in lines:
-        m = re.search(r"Keyword:\s*(.*?)\s*\|\s*IP:", line)
-        if m:
-            counter[m.group(1)] = counter.get(m.group(1), 0) + 1
+        end = line.rfind(suffix)
+        if end <= 0:
+            continue
+        head = line[:end]
+        start = head.find(prefix)
+        if start < 0:
+            continue
+        keyword = head[start + len(prefix) :].strip()
+        if keyword:
+            counter[keyword] = counter.get(keyword, 0) + 1
     top = sorted(counter.items(), key=lambda kv: kv[1], reverse=True)[:20]
     return {
         "total": len(lines),

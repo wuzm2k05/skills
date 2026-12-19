@@ -66,6 +66,10 @@ class TestDetailOk:
         ``shopLogo``、``supplierCode`` 之类更不该外流。字段名清单虽然不含值，但它
         描述的是上游内部结构，同样属于服务端实现细节——一旦回传，客户端就会开始
         依赖字段名，日后换上游即成为破坏性变更。
+
+        ``pic_url`` 也已在响应里摘掉：它唯一的用途是"构造缩略图地址"，而这件事
+        现在由服务端在本接口内完成（``data.preview``）。少了这个字段，
+        "退回原图"这条规则在结构上就不可能被违反。
         """
         r = await api.get("/api/v1/detail", params={"source": 2, "id": "210001"})
         body = r.json()
@@ -77,8 +81,136 @@ class TestDetailOk:
         assert set(body["data"]) == {
             "goodsId", "source", "platform", "title", "shopName",
             "buy_url", "coupon_code", "original_price", "actual_price",
-            "coupon_price", "month_sales", "pic_url", "invoice", "warranty",
+            "coupon_price", "month_sales", "preview", "invoice", "warranty",
         }
+
+
+class TestDetailPreview:
+    """缩略图：构造 + 像素校验 + best-effort 降级。
+
+    设计要点（见 reference/api.md 与 skill-server-boundary.md §2.1）：
+    - 校验挂在 ``detail`` 上，因为客户端本来就要为每一行要渲染的商品调它；
+    - 图片地址有两个来源、**调用方回传的优先**：部分渠道（实测京东）详情接口未授权，
+      上游返回 ``data: null``，服务端自己拿不到图片地址，只能靠 ``pic_url`` 入参；
+    - ``preview`` 为 ``None`` 表示"该行降级为纯文字"，**不是错误**；
+    - **探测失败绝不影响 ``buy_url``**——链接是用户马上要点的东西。
+    """
+
+    #: 白名单内的图片地址（``example.com`` 不在白名单，用它会让探测恒定 no_rule）
+    THUMB = "https://img.alicdn.com/bao/uploaded/i1/{}.jpg"
+
+    async def test_returns_verified_thumbnail(self, api: httpx.AsyncClient) -> None:
+        """白名单 host + 真 24×24 响应 → 返回可直接写进表格的地址。"""
+        r = await api.get("/api/v1/detail", params={"source": 2, "id": "210001"})
+        data = r.json()["data"]
+
+        assert data["preview"] is not None
+        assert data["preview"]["width"] == 24
+        assert data["preview"]["url"].endswith("_24x24.jpg")
+        assert data["preview"]["url"].startswith("https://img.alicdn.com/")
+
+    async def test_pic_url_argument_used_when_upstream_unauthorized(
+        self, api: httpx.AsyncClient
+    ) -> None:
+        """**京东场景**：上游详情未授权（data 为 null）时，仍要能出缩略图。
+
+        实测京东 ``goods/detail`` 恒返回 ``code 202 jd未授权 / data: null``，
+        所以服务端唯一的图片地址来源就是调用方回传的 ``pic_url``。这条用例就是
+        锁住"传了 pic_url 就必须能出图"，否则京东整列都没图。
+        """
+        r = await api.get(
+            "/api/v1/detail",
+            params={"source": 2, "id": "jd210001", "pic_url": self.THUMB.format("jd210001")},
+        )
+        body = r.json()
+        data = body["data"]
+
+        assert r.status_code == 200
+        assert data["preview"] is not None, body["warnings"]
+        assert data["preview"]["url"].endswith("_24x24.jpg")
+        # 链接照常返回（转链接口是另一条路径，不受详情未授权影响）
+        assert data["buy_url"] == "https://item.example.com/jd210001"
+
+    async def test_missing_pic_url_only_costs_the_image(
+        self, api: httpx.AsyncClient
+    ) -> None:
+        """漏传 ``pic_url`` 只应让该行没图，**绝不能连购买链接一起失败**。
+
+        所以这个参数故意不是必填（FastAPI 侧是可选 Query，CLI 侧默认 None）。
+        """
+        r = await api.get("/api/v1/detail", params={"source": 2, "id": "jd210001"})
+        body = r.json()
+
+        assert r.status_code == 200
+        assert body["data"]["preview"] is None
+        assert body["data"]["buy_url"] == "https://item.example.com/jd210001"
+
+    async def test_no_pic_url_in_response(self, api: httpx.AsyncClient) -> None:
+        """``pic_url`` 不再随响应出去（客户端拿它没有用处）。"""
+        r = await api.get("/api/v1/detail", params={"source": 2, "id": "210001"})
+        assert "pic_url" not in r.json()["data"]
+        assert "picUrl" not in json.dumps(r.json(), ensure_ascii=False)
+
+    async def test_size_mismatch_degrades_to_null(self, api: httpx.AsyncClient) -> None:
+        """CDN 静默回原图（800×800）→ preview 为 null，且**链接照常返回**。"""
+        r = await api.get(
+            "/api/v1/detail",
+            params={"source": 2, "id": "jd-origin800", "pic_url": "https://img.alicdn.com/origin800.jpg"},
+        )
+        body = r.json()
+        data = body["data"]
+
+        assert data["preview"] is None
+        assert data["buy_url"] == "https://item.example.com/jd-origin800"
+        assert any("缩略图未取得" in w for w in body["warnings"])
+        # warnings 里只给原因枚举，不回传探测目标（它会被渲染进用户可见的回答）
+        assert "size_mismatch" in " ".join(body["warnings"])
+        assert "img.alicdn.com" not in " ".join(body["warnings"])
+
+    async def test_redirect_is_not_followed(self, api: httpx.AsyncClient) -> None:
+        """白名单 host 返回 302 指向内网 → 判 redirect 失败，**不跟随**。
+
+        跟随的话请求会真的打到 ``169.254.169.254``（云元数据端点）：白名单被绕过。
+        """
+        r = await api.get(
+            "/api/v1/detail",
+            params={"source": 2, "id": "jd-redirect", "pic_url": "https://img.alicdn.com/redirect.jpg"},
+        )
+        body = r.json()
+
+        assert body["data"]["preview"] is None
+        assert "redirect" in " ".join(body["warnings"])
+        # 关键：链接不受影响
+        assert body["data"]["buy_url"] == "https://item.example.com/jd-redirect"
+
+    async def test_garbage_body_is_unreadable(self, api: httpx.AsyncClient) -> None:
+        """返回非图片内容（可能是登录页/错误页）→ 不得当成图片写进表格。"""
+        r = await api.get(
+            "/api/v1/detail",
+            params={"source": 2, "id": "jd-garbage", "pic_url": "https://img.alicdn.com/garbage.jpg"},
+        )
+        body = r.json()
+        assert body["data"]["preview"] is None
+        assert "unreadable" in " ".join(body["warnings"])
+
+    async def test_unsupported_width_rejected(self, api: httpx.AsyncClient) -> None:
+        """``preview_width`` 是调用方可控维度，只接受已实测的值，其余 400。
+
+        不设白名单的话，传任意值就能让缓存键空间与出口探测流量失控。
+        """
+        r = await api.get(
+            "/api/v1/detail", params={"source": 2, "id": "210001", "preview_width": 9999}
+        )
+        assert r.status_code == 400
+        assert "preview_width" in r.json()["detail"]
+
+    async def test_cache_does_not_change_conclusion(
+        self, api: httpx.AsyncClient, api_from_cache: httpx.AsyncClient
+    ) -> None:
+        """缓存只做优化，不承担正确性：命中缓存与首次探测结论必须一致。"""
+        first = await api.get("/api/v1/detail", params={"source": 2, "id": "210001"})
+        second = await api_from_cache.get("/api/v1/detail", params={"source": 2, "id": "210001"})
+        assert first.json()["data"]["preview"] == second.json()["data"]["preview"]
 
 
 class TestDetailUnauthorizedChannel:

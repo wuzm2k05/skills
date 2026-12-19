@@ -21,13 +21,32 @@ from ..config import SOURCE_NAMES, settings
 
 
 class UpstreamError(RuntimeError):
-    """上游不可用或返回异常结构。"""
+    """上游不可用或返回异常结构。
 
-    def __init__(self, message: str, *, status: int | None = None, payload: Any = None) -> None:
+    ``retryable`` 说明这个错误**值不值得重试**：
+
+    * ``True`` —— 超时、网络错误、429、5xx：瞬时故障，退避重试有意义；
+    * ``False`` —— 4xx（401/403/404…）、响应体结构不对、上游业务码拒绝
+      （如京东详情 ``code 202 jd未授权``）：**重试多少次结果都一样**，
+      重试只是白等 3 轮并放大风控风险。
+
+    默认 ``True`` 是为了兼容"上游偶发返回非 JSON"这类瞬时情况；构造时按具体
+    场景显式传 ``retryable=False`` 更准确。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        payload: Any = None,
+        retryable: bool = True,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.status = status
         self.payload = payload
+        self.retryable = retryable
 
 
 # --------------------------------------------------------------------------- #
@@ -125,16 +144,19 @@ class MaishouClient:
                         method, url, headers=headers, data=data, json=json_body
                     )
                 if response.status_code >= 500 or response.status_code == 429:
+                    # 瞬时故障：值得退避重试
                     raise UpstreamError(
                         f"上游返回 {response.status_code}",
                         status=response.status_code,
                         payload=response.text[:500],
                     )
                 if response.status_code >= 400:
+                    # 4xx：401/403/404 这类重试多少次都一样，只会白等并把请求量放大
                     raise UpstreamError(
                         f"上游返回 {response.status_code}",
                         status=response.status_code,
                         payload=response.text[:500],
+                        retryable=False,
                     )
                 # 上游有时返回带 BOM 的 JSON
                 text = response.content.decode("utf-8-sig", errors="replace")
@@ -149,10 +171,26 @@ class MaishouClient:
                         "上游返回顶层结构不是对象",
                         status=response.status_code,
                         payload=str(payload)[:500],
+                        retryable=False,
+                    )
+                # 上游的**业务错误码**：HTTP 200 但 code != 200（实测京东详情返回
+                # ``{"status":"error","code":202,"message":"jd未授权","data":null}``）。
+                # 这是确定性拒绝，重试无意义——而且要**立即**报错，不能让它一路走到
+                # 上层把 ``data: null`` 当成"上游没数据"。
+                code = payload.get("code")
+                if code not in (None, 200, "200", 0, "0"):
+                    raise UpstreamError(
+                        f"上游业务码 {code}：{payload.get('message') or '未提供原因'}",
+                        status=response.status_code,
+                        payload=text[:500],
+                        retryable=False,
                     )
                 return payload
             except (httpx.TimeoutException, httpx.TransportError, UpstreamError) as exc:
                 last_exc = exc
+                if isinstance(exc, UpstreamError) and not exc.retryable:
+                    # 确定性失败：第一次就停，不退避也不重试
+                    break
                 if attempt >= settings.upstream_retries:
                     break
                 # 指数退避 + 抖动，避免重试风暴
@@ -280,11 +318,15 @@ class MaishouClient:
         detail: dict[str, Any],
         target: dict[str, Any],
     ) -> dict[str, Any]:
-        """解析详情：购买链接、淘口令、专票与质保。
+        """解析详情：购买链接、淘口令。
 
         **不保留上游原始结构**（``raw_detail`` / ``raw_target``）：detail 有 69~70
         个字段，客户端一个都用不上，而其中 ``commission``（推广佣金）、``shopLogo``、
         ``supplierCode`` 之类更不该外流。留一行日志即可，不要随响应出去。
+
+        ``pic_url`` 保留在结构里，但**调用方（detail 路由）会把它 pop 掉**：它现在
+        只作为服务端缩略图探测的输入，不再随响应出去（客户端拿它没有任何用处，
+        少了这个字段，"退回原图"也就结构性不可能发生了）。
         """
         title = detail.get("title") or ""
         blob = title + " " + str(detail.get("description") or "") + " " + str(

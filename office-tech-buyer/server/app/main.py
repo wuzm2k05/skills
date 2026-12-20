@@ -197,6 +197,7 @@ async def root() -> dict[str, Any]:
         "version": settings.app_version,
         "docs": "/docs",
         "endpoints": [
+            f"{settings.api_prefix}/meta",
             f"{settings.api_prefix}/search?keyword=惠普 M126a&source=0&page=1",
             f"{settings.api_prefix}/detail?source=2&id=123456789",
             f"{settings.api_prefix}/consumable/unmatched",
@@ -206,6 +207,52 @@ async def root() -> dict[str, Any]:
             f"{settings.api_prefix}/ops/api-log/search?q=惠普",
         ],
         "sources": SOURCE_NAMES,
+    }
+
+
+@app.get(f"{settings.api_prefix}/meta", summary="服务能力元数据（调用方据此适配）")
+async def meta() -> dict[str, Any]:
+    """下发**平台知识**，让调用方不必把它抄进自己的代码。
+
+    调用方（WorkBuddy / 豆包 / …）启动时读一次，就知道本服务支持哪些取值、缺省是多少。
+    **不该让每个调用方各维护一份副本**——各 CDN 的接受度并不一样
+    （实测 alicdn 拒 28/44/56/192/256/512，其余三家任意值都认），
+    抄一份必然过期，而过期的名单会把本来能出的图拒掉。
+
+    只回**能力**，不回任何运维数据（日志路径、映射表条数之类不在这里）。
+    """
+    from .services.preview import snap_width  # 局部导入，避免与 main 的导入顺序纠缠
+
+    widths = sorted(settings.preview_widths or [settings.preview_width])
+    return {
+        "service": settings.app_name,
+        "version": settings.app_version,
+        "api_prefix": settings.api_prefix,
+        # 渠道表：渲染"平台"列时要用，别再自己抄一份
+        "sources": SOURCE_NAMES,
+        "preview": {
+            "default_width": settings.preview_width,
+            "supported_widths": widths,
+            "min_width": settings.preview_width_min,
+            "max_width": settings.preview_width_max,
+            # 传了不在 supported_widths 里的值时会就近吸附；这里把映射也给出，
+            # 免得调用方自己算一套（吸附在服务端是权威的，前端算可能不一致）
+            "snap_examples": {
+                width: snap_width(width, widths)
+                for width in (28, 44, 56, 96, 150, 192, 256, 512)
+                if snap_width(width, widths) is not None
+            },
+            "notes": (
+                "宽度由调用方按行文字高度估一个统一值传进来（24px≈一行文字高），"
+                "同一张表要用同一个值。不在 supported_widths 里的值会就近吸附，"
+                "实际尺寸在 data.preview.width 里回报——按那个字段渲染/布局，不要按请求值。"
+            ),
+        },
+        "detail": {
+            # 这一行的 picUrl 必须回传，否则部分渠道（实测京东）出不了图
+            "required_params": ["source", "id"],
+            "pic_url_required_for_preview": True,
+        },
     }
 
 

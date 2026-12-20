@@ -83,13 +83,51 @@ class TestBuyUrlNeverBlockedByImage:
 
 
 class TestPreviewWidthBoundary:
+    """尺寸由宿主声明；服务端能吸附的就吸附，离谱的才拒。
+
+    设计意图（见 `preview.snap_width` 与 `/api/v1/meta`）：前端可能是豆包、
+    WorkBuddy 或别的，都不该去背 CDN 的尺寸表。所以「不在支持集里」**不是错误**，
+    而是就近吸附；只有超出合理范围（``preview_width_min/max``）才 400。
+    """
+
     async def test_default_width_is_24(self, api: httpx.AsyncClient) -> None:
         r = await api.get("/api/v1/detail", params={"source": 2, "id": "210001"})
         assert r.json()["data"]["preview"]["width"] == 24
 
-    @pytest.mark.parametrize("width", [0, -1, 1, 23, 25, 9999, 100000])
-    async def test_unsupported_widths_rejected(self, api: httpx.AsyncClient, width: int) -> None:
-        """调用方可控的维度，只接受服务端已实测过的取值。"""
+    @pytest.mark.parametrize("width", [16, 24, 30, 40, 48, 60, 64, 80, 100, 128, 160, 200, 320])
+    async def test_supported_widths_honoured_exactly(
+        self, api: httpx.AsyncClient, width: int
+    ) -> None:
+        r = await api.get(
+            "/api/v1/detail", params={"source": 2, "id": "210001", "preview_width": width}
+        )
+        assert r.status_code == 200
+        assert r.json()["data"]["preview"]["width"] == width
+
+    @pytest.mark.parametrize(
+        ("requested", "expected"),
+        [(23, 24), (25, 24), (26, 24), (28, 30), (44, 40), (56, 60), (96, 100), (150, 160)],
+    )
+    async def test_unsupported_but_reasonable_widths_snap(
+        self, api: httpx.AsyncClient, requested: int, expected: int
+    ) -> None:
+        """被 CDN 拒的尺寸（28/44/56…）不该变成"没图"，而是就近吸附。
+
+        `preview.width` 报的是**吸附后**的实际尺寸——宿主按这个字段布局，
+        不是按它请求的那个值。
+        """
+        r = await api.get(
+            "/api/v1/detail",
+            params={"source": 2, "id": "210001", "preview_width": requested},
+        )
+        assert r.status_code == 200, requested
+        preview = r.json()["data"]["preview"]
+        assert preview is not None, requested
+        assert preview["width"] == expected, (requested, preview)
+
+    @pytest.mark.parametrize("width", [0, -1, 1, 8, 321, 9999, 100000])
+    async def test_out_of_range_widths_rejected(self, api: httpx.AsyncClient, width: int) -> None:
+        """超出生理范围的离谱值才拒——吸附只对"合理但 CDN 不认"的值有意义。"""
         r = await api.get(
             "/api/v1/detail", params={"source": 2, "id": "210001", "preview_width": width}
         )

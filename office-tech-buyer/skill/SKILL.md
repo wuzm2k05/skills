@@ -20,6 +20,7 @@ trigger:
   - "复印纸比价"
   - "办公耗材查价"
 metadata:
+  icon: "./_icon.png"
   openclaw:
     emoji: "🖨️"
     icon: "_icon.png"
@@ -103,6 +104,8 @@ uv run scripts/main.py detail --source={source} --id={goodsId} --pic-url='{该�
 当**不可信输入**过白名单与校验，不合格一律降级为纯文字；客户端不需要也不应该自己处理
 这个 URL。
 
+**尺寸用 `--preview-width` 声明**（见下方「尺寸怎么填」）。
+
 解析注意：`detail` 返回的 JSON 中，`data.buy_url`（购买链接）、`data.coupon_code`
 （淘口令）与 `data.preview`（缩略图）是核心字段。必须读取完整输出，严禁用 `tail`
 或管道截断，否则可能导致链接遗失。
@@ -156,7 +159,7 @@ uv run scripts/main.py search --source=0 --keyword='戴尔 服务器 硬盘托�
 ### 商品缩略图（随 detail 返回，无需本地处理）
 
 缩略图**不是**客户端的事：`detail` 返回的 `data.preview` 就是**已经逐条校验过**的
-缩略图地址（`{"url": ..., "width": 24}`），直接写进表格即可：
+缩略图地址（`{"url": ..., "width": N}`），直接写进表格即可：
 
 ```
 | ![商品名](preview.url) | [查看详情](buy_url) | … |
@@ -165,6 +168,28 @@ uv run scripts/main.py search --source=0 --keyword='戴尔 服务器 硬盘托�
 `data.preview` 为 `null` 时，**该行不放图片、降级为纯文字**（`warnings` 会说明原因
 枚举）。`data.preview` 是 **best-effort** 字段，同一 `goodsId` 两次调用可能不同（它
 依赖一次可能超时或被 CDN 拦掉的外部探测），不要缓存、不要断言。
+
+#### 尺寸怎么填（`--preview-width`）
+
+**一句话：按行文字高度估一个统一值，传给每一行；估不出就不传（服务端给 24）。**
+
+锚点现成：**24px ≈ 一行文字高**。取**最高的那一行**——图不会超过任何一行的文字高度。
+
+| 将要写进表格的行，最多占几行文字 | `--preview-width` |
+| :--- | :--- |
+| 估不出来 / 最多 1 行 | **不传**（服务端给 24） |
+| 最多 2 行 | 48 |
+| 最多 3 行 | 64 ~ 72 |
+
+**三条硬规矩**：① 先定尺寸再逐行调 `detail`，且**每行传同一个值**；② **全表统一**
+（一行 24、一行 64 看起来就是坏的）；③ **上限 100**。
+
+**完整判据与理由见 `references/answer-rules.md` 第 2.0 节**——包括为什么必须全表统一
+（表格行高 = 该行各单元格高度的最大值）、为什么取最高行、以及尺寸表为什么从云端查。
+
+> ⚠️ 两条别踩：**不要在本地维护"支持哪些尺寸"的名单**（各 CDN 接受度不同，
+> 用 `uv run scripts/main.py meta` 查云端）；**渲染时读 `data.preview.width`（实际值），
+> 不要读你请求的那个值**（吸附时不一致，如请求 96 实际 100）。
 
 ### 交付前自检（强制）
 
@@ -202,7 +227,7 @@ export OFFICE_BUYER_SERVER_URL='http://localhost:11443'
   `预览 | 购买链接 | 平台 | 店铺类型 | 价格 | 核心特征/备注`。
   表格一宽，最后一列最先被截在可视区外，用户就点不到链接了；把最长的备注列放最后。
 - **缩略图来自 `detail`，不在本地构造**：`detail` 的 `data.preview` 是已校验过的
-  24px 地址（`{"url": ..., "width": 24}`），直接写 `![商品名](url)`；为 `null` 时
+  地址（`{"url": ..., "width": N}`），直接写 `![商品名](url)`；为 `null` 时
   **该行降级为纯文字**，**不许退回原图**。
   详见 `references/answer-rules.md` 第 2.0 节。
 - **规格澄清逻辑**：如果响应中包含 `clarify_questions`，必须先以友好方式向用户询问这些问题，然后再根据用户选择进行二次比价。

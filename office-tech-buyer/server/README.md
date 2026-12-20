@@ -58,7 +58,7 @@ uv run python -m app.main
 | 参数 | 为什么需要 |
 | :--- | :--- |
 | `pic_url` | **缩略图的输入**，把该行 `search` 结果里的 `items[].picUrl` 原样传回来。**实测京东的详情接口未授权**（上游恒返回 `code 202 jd未授权`、`data: null`），服务端自己拿不到图片地址——不传这个参数，京东整列都没有缩略图。它是**第三方上游数据、属不可信输入**，服务端按白名单 + 四道校验处理，不合格降级为纯文字。**故意不是必填**：漏传只让该行没图，绝不影响 `buy_url`。 |
-| `preview_width` | 缩略图边长，缺省 24。只接受 `OFFICE_BUYER_PREVIEW_WIDTHS` 里的值，其余 400。 |
+| `preview_width` | 缩略图边长，缺省 24（≈一行文字高）。调用方按行文字高度估一个统一值传进来。取值不在支持集里会**就近吸附**（如 28→30、96→100），只有超出 16~320 才 400。 |
 
 ### 示例
 
@@ -73,8 +73,8 @@ curl "http://localhost:11443/api/v1/search?keyword=%E6%9C%AA%E7%9F%A5%E5%86%B7%E
 # pic_url 取自 search 结果的 items[].picUrl（京东等未授权渠道必须传，否则没有缩略图）
 curl "http://localhost:11443/api/v1/detail?source=2&id=123456789&pic_url=https%3A%2F%2Fimg14.360buyimg.com%2F..."
 
-# 指定缩略图边长（只接受服务端已实测的取值，其余 400）
-curl "http://localhost:11443/api/v1/detail?source=2&id=123456789&preview_width=24"
+# 指定缩略图边长（缺省 24；不在支持集里的值会就近吸附，超出 16~320 才 400）
+curl "http://localhost:11443/api/v1/detail?source=2&id=123456789&preview_width=48"
 ```
 
 ### `search` 响应结构
@@ -217,11 +217,10 @@ curl "http://localhost:11443/api/v1/detail?source=2&id=123456789&preview_width=2
 | **best-effort** | 依赖一次可能超时/被拦的外部探测，**同一 `goodsId` 两次调用可以不同**，不要缓存或断言。 |
 | **失败不影响链接** | 探测失败只让 `preview` 变 null，`buy_url` / `coupon_code` 照常返回——链接是用户下一步就要点的东西。 |
 | **失败原因在 `warnings`** | 只给枚举（`no_rule` / `size_mismatch` / `http_error` / `timeout` / `redirect`），**不回传探测目标主机**（warnings 会进到用户可见的回答里）。 |
-| **`preview_width`** | 缺省 24（WorkBuddy 这类不支持行内 HTML 的宿主的限制）。只接受 `OFFICE_BUYER_PREVIEW_WIDTHS` 里的值，其余 400——这是调用方可控维度，放开等于放大探测流量与缓存基数。 |
+| **`preview_width`** | 缺省 24（≈一行文字高，表格模板里正好）。调用方按行文字高度估一个统一值传入；取值不在支持集里会**就近吸附**，只有超出 16~320 才 400——范围收在服务端，是为了不让每个调用方各背一份 CDN 尺寸表。 |
 
 缩略图探测的安全与性能要点（为什么**绝不跟随重定向**、为什么用**独立 client 与信号量**、
-为什么**不做 host 级负缓存**），见 `app/services/preview.py` 的模块 docstring 与
-`../skill-server-boundary.md` §2.1 / §4.7~§4.9。
+为什么**不做 host 级负缓存**），见 `app/services/preview.py` 的模块 docstring。
 
 ## 3. 目录结构
 
@@ -433,8 +432,9 @@ jq -r 'select(.path|endswith("/detail")) | .preview_reason' logs/api.log | sort 
 | `OFFICE_BUYER_API_LOG_ENABLED` | `1` | 是否记录 API 访问日志（见 [第 4.3 节](#43-api-访问日志logsapilog回看用户查了什么)） |
 | `OFFICE_BUYER_API_LOG_MAX_BYTES` | `8388608` | API 日志单分片上限（字节） |
 | `OFFICE_BUYER_API_LOG_BACKUP_COUNT` | `5` | API 日志保留的历史分片数 |
-| `OFFICE_BUYER_PREVIEW_WIDTH` | `24` | 缺省缩略图边长（px）。24 是宿主限制的默认值，不是业务常量 |
-| `OFFICE_BUYER_PREVIEW_WIDTHS` | `24` | **允许**请求的边长白名单（逗号分隔）。其余取值一律 400 |
+| `OFFICE_BUYER_PREVIEW_WIDTH` | `24` | **服务端全局缺省**缩略图边长（px），受众是服务端运维。24≈一行文字高，不是业务常量。与调用方传入的 `preview_width` 无关（那个按次生效） |
+| `OFFICE_BUYER_PREVIEW_WIDTHS` | 见下行 | **允许**请求的边长（逗号分隔）。默认 20 个值：`16,20,24,30,32,36,40,48,50,60,64,72,80,90,100,120,128,160,200,320`。不在其中的值会**就近吸附**，只有超出 `_MIN`~`_MAX` 才 400 |
+| `OFFICE_BUYER_PREVIEW_WIDTH_MIN` / `_MAX` | `16` / `320` | 允许请求的边长范围；范围外直接 400，不做吸附 |
 | `OFFICE_BUYER_PREVIEW_TIMEOUT` | `3.0` | 单次缩略图探测超时（秒）。紧于上游超时：`detail` 的响应里有用户马上要点的链接 |
 | `OFFICE_BUYER_PREVIEW_CONCURRENCY` | `4` | 探测并发上限。**独立于上游信号量**，打太密会被当作爬虫封 |
 | `OFFICE_BUYER_PREVIEW_CACHE_TTL` | `600` | 探测结论的进程内缓存 TTL（秒），`0` 关闭。**只做优化，不承担正确性** |

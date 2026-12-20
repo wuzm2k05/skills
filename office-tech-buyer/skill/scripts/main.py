@@ -86,6 +86,23 @@ def page_arg(value: str) -> str:
     return str(number)
 
 
+def preview_width_arg(value: str) -> str:
+    """``--preview-width`` 校验器：只要是个正整数就放行。
+
+    **刻意不在本地设"支持哪些尺寸"的白名单**：那是平台知识（各 CDN 的接受度不同），
+    由云端持有、并在 ``GET /api/v1/meta`` 下发。本地拦一道只会让"云端放宽了尺寸、
+    但客户端还在按旧表拒"这类问题出现——尺寸合不合法交给云端判，**不在支持集里会
+    就近吸附**，超出范围才由云端返回 400。
+    """
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"缩略图尺寸必须是整数，收到 {value!r}")
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"缩略图尺寸必须为正整数，收到 {number}")
+    return str(number)
+
+
 def _reconfigure(stream: object) -> object:
     """把流切到 UTF-8；不是 UTF-8 且可包装时返回新的包装器，否则原样返回。"""
     encoding = (getattr(stream, "encoding", None) or "").upper()
@@ -208,8 +225,27 @@ def build_parser() -> argparse.ArgumentParser:
             "云端会把它当不可信输入过白名单校验，本地不要做任何处理。"
         ),
     )
+    detail_parser.add_argument(
+        "--preview-width",
+        type=preview_width_arg,
+        default=None,
+        help=(
+            "缩略图边长（px）。**按行文字高度估算，全表统一**——先看将要写进表格的各行"
+            "占几行文字（24px≈一行），取**最高的那一行**作为统一值（最多 2 行→48，"
+            "3 行→64），然后把这个值传给每一行。不传则用服务端缺省 24。"
+            "取值不在服务端支持集里会就近吸附（96→100），**实际尺寸看返回的 "
+            "data.preview.width**。支持范围用 `meta` 子命令查。"
+        ),
+    )
 
     sub.add_parser("unmatched", help="查看云端未命中关键词日志统计（运维用）")
+    sub.add_parser(
+        "meta",
+        help=(
+            "查看云端能力元数据（渠道表、缩略图支持尺寸、缺省值等）。"
+            "**尺寸该填多少先问它**——平台知识由云端持有，本地不要抄一份。"
+        ),
+    )
 
     return parser
 
@@ -221,20 +257,25 @@ def dispatch(args: argparse.Namespace) -> dict:
             {"keyword": args.keyword, "source": str(args.source), "page": str(args.page)},
         )
     if args.command == "detail":
-        return request(
-            "/detail",
-            {
-                "id": args.id,
-                "source": str(args.source),
-                # 云端据此构造并校验缩略图；它不是客户端的业务字段，只是原样转发
-                "pic_url": args.pic_url,
-            },
-        )
+        params = {
+            "id": args.id,
+            "source": str(args.source),
+            # 云端据此构造并校验缩略图；它不是客户端的业务字段，只是原样转发
+            "pic_url": args.pic_url,
+        }
+        # 尺寸由调用方按行文字估算后声明；不给就让服务端用缺省值（24）。
+        # **这里只管透传**：合法性与范围由服务端判（那是平台知识，本地不抄）。
+        width = getattr(args, "preview_width", None)
+        if width is not None:
+            params["preview_width"] = width
+        return request("/detail", params)
     if args.command == "unmatched":
         return request("/consumable/unmatched", {"limit": "200"})
+    if args.command == "meta":
+        return request("/meta", {})
     return {
         "status": "NO_COMMAND",
-        "message": "请指定子命令：search / detail / unmatched",
+        "message": "请指定子命令：search / detail / unmatched / meta",
         "server": server_url(),
     }
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 import sys
 import zlib
@@ -25,6 +26,7 @@ if str(SERVER_DIR) not in sys.path:
 from app.config import settings  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services.maishou88 import maishou  # noqa: E402
+from app.services.preview import max_bytes_for  # noqa: E402
 from app.services.preview import preview_probe  # noqa: E402
 
 PLATFORMS = {1: "淘宝/天猫", 2: "京东", 3: "拼多多"}
@@ -56,8 +58,10 @@ PNG_48 = make_png(48, 48)
 #: 800×800 的"静默回原图"样本，用于验证 size_mismatch
 PNG_800 = make_png(800, 800)
 
-#: 与 ``preview.MAX_BYTES`` 对齐（conftest 不 import 被测模块的常量，避免耦合，
-#: 但一旦两处不一致，构造出的样本就测不到想测的分支，所以这里写明来源）
+#: 与 ``preview.max_bytes_for(24)`` 对齐（conftest 不 import 被测模块的常量，避免耦合，
+#: 但一旦两处不一致，构造出的样本就测不到想测的分支，所以这里写明来源）。
+#: 注意字节上限现在是**按 width 放大**的（24px → 32KB，320px → 61KB），
+#: 所以这条常量只对 24px 场景有效。
 PREVIEW_MAX_BYTES = 32768
 
 
@@ -102,13 +106,37 @@ def make_preview_handler() -> Callable[[httpx.Request], Any]:
     ``redirect``        302 → ``169.254.169.254``（必须判 redirect 且**不跟随**）
     ``origin800``       800×800（模拟"CDN 静默回原图"）
     ``garbage``         非图片字节（模拟登录页/错误页）
-    ``48x48``           48×48（走进"更大的 width"分支时用）
     ``vp8scaled``       带 scale 标志位的 24×24 有损 WebP（回归 `& 0x3FFF`）
     ``vp8bad``          起始码不对的伪 VP8 头（应判 unreadable）
-    ``hugebytes``       24×24 但字节数超 ``MAX_BYTES``（应判 too_large）
+    ``hugebytes``       24×24 但字节数超字节上限（应判 too_large）
+    （其它）             **按请求的尺寸**返回对应大小的 PNG——
+                        ``_48x48.jpg`` → 48×48、``/s64x64_jfs/`` → 64×64。
+                        宿主可以要 16~320 之间任何尺寸，假 CDN 必须跟着变，
+                        否则"多尺寸"这条路径根本测不到。
     ==================  ====================================================
     """
     redirects: list[str] = []
+    #: 尺寸 → PNG 字节，按需生成并复用（避免每次请求都重新编码）
+    png_cache: dict[int, bytes] = {}
+
+    def png_of(size: int) -> bytes:
+        if size not in png_cache:
+            png_cache[size] = make_png(size, size)
+        return png_cache[size]
+
+    def requested_size(path: str) -> int | None:
+        """从候选地址里抠出请求的尺寸（各 CDN 的写法都认）。"""
+        for pattern in (
+            re.compile(r"[_~](\d{1,4})x(\d{1,4})"),
+            re.compile(r"/s(\d{1,4})x(\d{1,4})_"),
+            re.compile(r"_(\d{1,4})w_(\d{1,4})h"),
+            re.compile(r"thumbnail/(\d{1,4})x(\d{1,4})"),
+            re.compile(r"resize,[^&]*w_(\d{1,4})"),
+        ):
+            match = pattern.search(path)
+            if match:
+                return int(match.group(1))
+        return None
 
     async def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -128,14 +156,12 @@ def make_preview_handler() -> Callable[[httpx.Request], Any]:
             return httpx.Response(200, content=webp_vp8(24, 24, scale_bits=0b11),
                                   headers={"content-type": "image/webp"})
         if "hugebytes" in path:
-            # 真 24×24 头 + 大量填充，让总字节数超过 MAX_BYTES（校验必须先拦字节数）
-            padding = b"\x00" * (PREVIEW_MAX_BYTES + 1024)
+            # 真 24×24 头 + 大量填充，让总字节数超过该尺寸的粗筛上限
+            padding = b"\x00" * (max_bytes_for(24) + 1024)
             return httpx.Response(200, content=make_png(24, 24) + padding,
                                   headers={"content-type": "image/png"})
-        if "48x48" in path:
-            # 走"更大的尺寸"分支时返回 48×48
-            return httpx.Response(200, content=PNG_48, headers={"content-type": "image/png"})
-        return httpx.Response(200, content=PNG_24, headers={"content-type": "image/png"})
+        size = requested_size(path) or 24
+        return httpx.Response(200, content=png_of(size), headers={"content-type": "image/png"})
 
     handler.redirects = redirects  # type: ignore[attr-defined]
     return handler

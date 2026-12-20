@@ -33,8 +33,17 @@ def settings_from_env(**env: str) -> Settings:
 class TestPreviewWidths:
     """``OFFICE_BUYER_PREVIEW_WIDTHS`` 是可被运维写错的地方，必须扛住。"""
 
-    def test_defaults_to_24(self) -> None:
-        assert settings_from_env().preview_widths == [24]
+    def test_defaults_cover_a_useful_range(self) -> None:
+        """默认值要一次覆盖到 320px：前端可能是豆包、WorkBuddy 或别的，
+        不该每接一个新宿主都来改服务端配置。"""
+        widths = settings_from_env().preview_widths
+        assert min(widths) == 16
+        assert max(widths) == 320
+        assert 24 in widths and 48 in widths and 64 in widths   # 常见宿主尺寸
+        assert widths == sorted(widths), "应有序，便于人读"
+        # 夹在中间、CDN 不认的尺寸（28/44/56）**刻意不在**白名单里——
+        # 它们由 snap_width 就近吸附
+        assert 28 not in widths and 44 not in widths and 56 not in widths
 
     def test_accepts_multiple_ascii_ints(self) -> None:
         assert settings_from_env(OFFICE_BUYER_PREVIEW_WIDTHS="24,48,64").preview_widths == [24, 48, 64]
@@ -144,6 +153,9 @@ class TestDefaults:
         # 瞬时故障 TTL 必须显著短于正常 TTL（否则 CDN 抖一下就让商品长期没图）
         assert settings.preview_cache_transient_ttl < settings.preview_cache_ttl
         assert settings.preview_concurrency >= 1
+        # 缺省尺寸必须落在支持集与范围内，否则默认请求自己就出不了图
+        assert settings.preview_width in settings.preview_widths
+        assert settings.preview_width_min <= settings.preview_width <= settings.preview_width_max
 
     def test_api_log_defaults(self) -> None:
         assert settings.api_log_enabled is True

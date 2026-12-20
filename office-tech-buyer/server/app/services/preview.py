@@ -41,8 +41,24 @@ logger = logging.getLogger(__name__)
 
 #: 只读前 64KB。真缩略图 0.4~4KB，图片头更靠前；这个上限足够，又不会为校验下原图。
 MAX_READ = 65536
-#: 真缩略图的字节上限（实测 388B~4072B）。用于拦"静默回原图"的兜底粗筛。
-MAX_BYTES = 32768
+#: "静默回原图"的兜底粗筛上限。**按尺寸放大**：大尺寸的缩略图字节数本来就大——
+#: 实测同一张 alicdn 图 24px 是 0.8KB、128px 是 10KB、**320px 是 46KB**，
+#: 而 320px 正是我们白名单里的最大尺寸。写死 32768 会把 320px 这种**完全合法**的
+#: 缩略图判成 ``too_large``（实测：请求 320 时 preview 变成 null），
+#: 等于白名单开了一个尺寸却给不出图。
+#:
+#: 说清楚这条判据的定位：**真正的硬证据是逐条读图片头确认 ``size×size``**，
+#: 它已经能拦掉"静默回原图"（原图 800×800 起步，尺寸必然不符）。字节数只是
+#: 省流量的粗筛，所以宁可宽松——把合法缩略图误杀成"没图"的代价，比多读几 KB 大得多。
+#: 取「width² × 2 字节/像素」并保底 32KB，因此在 24~320 整个区间内它都不会
+#: 误杀（320px → 200KB，已超过 ``MAX_READ``，等于交给尺寸判据裁决）。
+MAX_BYTES_FLOOR = 32768
+MAX_BYTES_PER_PIXEL = 2.0
+
+
+def max_bytes_for(width: int) -> int:
+    """该尺寸下允许的最大响应字节数（省流量的粗筛，不是硬证据）。"""
+    return max(MAX_BYTES_FLOOR, int(width * width * MAX_BYTES_PER_PIXEL))
 #: 3xx：**不跟随**，直接判失败。
 REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 ALLOWED_SCHEMES = frozenset({"http", "https"})
@@ -59,6 +75,37 @@ MAX_PIC_URL_CHARS = 4096
 #: 在整段缓存期内一直没图。它们用独立的短 TTL，与确定性的
 #: ``no_rule`` / ``size_mismatch`` / ``unreadable`` 区分开。
 TRANSIENT_REASONS = frozenset({"timeout", "http_error"})
+
+
+def snap_width(width: int, allowed: list[int] | None = None) -> int | None:
+    """把请求的边长**就近吸附**到本服务实际支持的取值。
+
+    **为什么需要这一步**：各 CDN 的尺寸接受度不一样。实测 alicdn 有一份"预设尺寸
+    白名单"——``28`` / ``44`` / ``56`` / ``192`` / ``256`` / ``512`` 直接 ``HTTP 400``，
+    而 ``16~320`` 之间的其它值（含 30/40/48/64/80/100/128/160/200/320）都是精确命中。
+    其它三家（pddpic / 360buyimg / yangkeduo）任意值都认。
+
+    前端是豆包、WorkBuddy 还是别的，我们事先都不知道，也不该要求它们去背 CDN 的
+    尺寸表。所以：**宿主说自己要多大就给多大**，给不了就拿最接近的，并且**如实回报
+    实际用了哪个值**（``preview.width`` 报的是吸附后的值，不是请求值）。
+
+    吸附的代价实测很小：``28→30`` 偏差 +7%、``44→40`` 偏差 −9%、``56→60`` 偏差 +7%，
+    都在 ±10% 内。唯一偏差较大的是 ``256→200``（−22%），但这已超出常见表格缩略图的
+    量级。
+
+    返回 ``None`` 表示请求值离谱到不该吸附（超出 ``preview_width_min/max`` 范围），
+    由调用方按 400 处理。
+    """
+    options = sorted(allowed if allowed is not None else settings.preview_widths)
+    if not options:
+        options = [settings.preview_width]
+
+    if width < settings.preview_width_min or width > settings.preview_width_max:
+        return None
+    if width in options:
+        return width
+    # 取距离最近的；距离相同时取**较小**的那个（宁可略小，不要把表格撑宽）
+    return min(options, key=lambda option: (abs(option - width), option))
 
 
 # --------------------------------------------------------------------------- #
@@ -455,8 +502,9 @@ class PreviewProbe:
         if status not in (200, 206) or not body:
             detail["reason"] = "http_error"
             return False, detail
-        if len(body) > MAX_BYTES:
-            # 原图动辄 50KB~900KB，这一条基本就能判掉"静默回原图"
+        if len(body) > max_bytes_for(width):
+            # 原图动辄 67KB~415KB，且尺寸是 800×800 起步——这一条基本就能判掉"静默回原图"。
+            # 上限按 width 放大（见 max_bytes_for），免得把 320px 这种合法大缩略图误杀。
             detail["reason"] = "too_large"
             return False, detail
 
@@ -525,6 +573,9 @@ class PreviewProbe:
         ``preview`` 为 ``None`` 表示"这一行没有可用缩略图，请降级为纯文字"；
         ``reason`` 是要写进 ``warnings`` 的失败原因枚举（**不含 hostname**——
         warnings 会进到用户可见的回答里，不回传探测目标）。
+
+        ``preview.width`` 报的是**实际出图的尺寸**，不是调用方请求的那个——
+        请求值不在支持集里时会先吸附（如 28 → 30），宿主按这个字段做布局才对得上。
         """
         if not pic_url:
             return None, "no_pic_url"

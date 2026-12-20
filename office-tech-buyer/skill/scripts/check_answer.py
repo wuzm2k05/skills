@@ -61,11 +61,66 @@ SEVERITY_WARNING = "warning"
 #: 链接列里「确实拿不到链接」的合法写法（answer-rules 第 5 节：没有拿到链接的写"未获取"）
 MISSING_ACK_MARKERS = ("未获取", "未提供", "暂无链接", "未取到")
 
-#: 【预览】列允许出现的缩略图尺寸（px）。来源是服务端 `preview` 探测
-#: （``server/app/services/preview.py``）；缺省 24，服务端另有 `preview_widths` 白名单。
+#: 【预览】列的尺寸判据。
+#:
+#: 尺寸是按**行文字高度**估出来的（见 `references/answer-rules.md` 第 2.0 节），
+#: 所以本表用 24 还是 48 都合法——**关键是全表统一**，那一条由
+#: ``PREVIEW_SIZE_MIXED`` 检查。
+#:
+#:   * ``PREVIEW_MIN_PX`` / ``PREVIEW_MAX_PX``：服务端支持的尺寸范围，越界才是 error；
+#:   * ``PREVIEW_SIZE``：只是一个**参考值**（服务端缺省 24），用于在尺寸与它不同时
+#:     给一条温和提醒；它**不是**合规线，改它不会让任何回答从 PASS 变 FAIL。
+#:
+#: 客户端只顾自己写死一个值就会出问题：尺寸一变，合法的图会被判成违规。
+#: 因此只做**语法层**的量程检查——真伪由服务端的逐条像素校验保证。
 PREVIEW_SIZE = 24
-#: 带尺寸变形标记的合法上限：24/30/40 都在各 CDN 白名单内，更大的就别用了。
-PREVIEW_MAX_PX = 40
+PREVIEW_MIN_PX = 16
+PREVIEW_MAX_PX = 320
+
+#: 服务端能力接口的路径（只在提示文案里用；本脚本不主动发请求，
+#: 要同步能力请显式调 ``sync_preview_capability(server_url)``）。
+META_PATH = "/api/v1/meta"
+
+
+def configure_preview(*, default_width: int | None = None,
+                      min_width: int | None = None,
+                      max_width: int | None = None) -> None:
+    """用服务端 ``/meta`` 的能力覆盖尺寸判据（宿主按需调用一次）。
+
+    调用后 ``check_preview`` 就会按该宿主实际支持的尺寸范围来校验。
+    """
+    global PREVIEW_SIZE, PREVIEW_MIN_PX, PREVIEW_MAX_PX
+    if default_width is not None:
+        PREVIEW_SIZE = int(default_width)
+    if min_width is not None:
+        PREVIEW_MIN_PX = int(min_width)
+    if max_width is not None:
+        PREVIEW_MAX_PX = int(max_width)
+
+
+def sync_preview_capability(server_url: str, timeout: float = 10.0) -> dict | None:
+    """从服务端 ``GET /meta`` 拉取缩略图能力并应用；失败时保持现有判据。
+
+    **这是宿主适配的唯一入口**：平台知识（支持哪些尺寸）永远从服务端拿，
+    客户端不维护副本。拉不到就沿用内置默认值（16~320），不影响自检可用性。
+    """
+    import urllib.error
+    import urllib.request
+
+    url = f"{server_url.rstrip('/')}/api/v1/meta"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, ValueError, OSError):
+        return None
+
+    preview = payload.get("preview") or {}
+    configure_preview(
+        default_width=preview.get("default_width"),
+        min_width=preview.get("min_width"),
+        max_width=preview.get("max_width"),
+    )
+    return preview
 
 #: 链接列里属于「根本没写」的占位写法。归一化后精确匹配，一律算 error。
 PLACEHOLDER_CELLS = {
@@ -383,6 +438,10 @@ def check_preview(table: Table) -> list[Violation]:
         "（不要自己给原图拼变形参数——CDN 对不认识的参数会静默返回原图）。"
     )
     rows_with_image = 0
+    #: 本表出现过的缩略图尺寸 → 首次出现的行号。
+    #: 用来查「全表是否统一」——同表里混着 24 与 64，看起来就是坏的
+    #: （比整表偏小更糟），而且这是**唯一能自动查出来**的那条要求。
+    seen_sizes: dict[int, int] = {}
 
     for line_no, cells in table.rows:
         if index >= len(cells):
@@ -430,14 +489,32 @@ def check_preview(table: Table) -> list[Violation]:
             continue
 
         biggest = max(sizes)
+        # 记下这一行的尺寸，供表尾做「全表是否统一」检查
+        seen_sizes.setdefault(biggest, line_no)
+
         if biggest > PREVIEW_MAX_PX:
             violations.append(
                 Violation(
                     rule="PREVIEW_TOO_LARGE",
                     severity=SEVERITY_ERROR,
                     message=(
-                        f"【预览】列图片请求的尺寸是 {biggest}px，超过上限 {PREVIEW_MAX_PX}px。"
+                        f"【预览】列图片请求的尺寸是 {biggest}px，超过服务端支持上限 "
+                        f"{PREVIEW_MAX_PX}px。请用该宿主实际支持的尺寸"
+                        f"（见服务端 `GET {META_PATH}` 的 `preview.supported_widths`）。"
                         + template
+                    ),
+                    line=line_no,
+                    snippet=row_snippet(cells),
+                )
+            )
+        elif biggest < PREVIEW_MIN_PX:
+            violations.append(
+                Violation(
+                    rule="PREVIEW_TOO_SMALL",
+                    severity=SEVERITY_ERROR,
+                    message=(
+                        f"【预览】列图片请求的尺寸是 {biggest}px，小于服务端支持下限 "
+                        f"{PREVIEW_MIN_PX}px。" + template
                     ),
                     line=line_no,
                     snippet=row_snippet(cells),
@@ -449,14 +526,39 @@ def check_preview(table: Table) -> list[Violation]:
                     rule="PREVIEW_SIZE_ODD",
                     severity=SEVERITY_WARNING,
                     message=(
-                        f"【预览】列图片请求的尺寸是 {biggest}px，不是标准的 "
-                        f"{PREVIEW_SIZE}px。{PREVIEW_SIZE}px 约一行文字高、所有 CDN 都支持；"
-                        "更大的尺寸要先确认该 CDN 认这个值。"
+                        f"【预览】列图片请求的尺寸是 {biggest}px，与当前校验用的参考值 "
+                        f"{PREVIEW_SIZE}px 不同。**这不一定是错的**：尺寸是按行文字高度"
+                        "估出来的，全表统一即可（服务端支持 16~320 的多种尺寸）。"
+                        f"若本表确实统一用 {biggest}px，可调 "
+                        f"`configure_preview(default_width={biggest})` 消除这条告警；"
+                        "若同一张表里还混着别的尺寸，见下面的 PREVIEW_SIZE_MIXED。"
                     ),
                     line=line_no,
                     snippet=row_snippet(cells),
                 )
             )
+
+    # 「全表统一」是硬要求：一行 24、一行 64 看起来就是坏的（比整表偏小更糟）。
+    # 这也是尺寸这件事里**唯一能自动查出来**的一条——统一即可，用哪个值不重要。
+    if len(seen_sizes) > 1:
+        detail = "、".join(
+            f"{size}px（首次出现在第 {line} 行）"
+            for size, line in sorted(seen_sizes.items())
+        )
+        violations.append(
+            Violation(
+                rule="PREVIEW_SIZE_MIXED",
+                severity=SEVERITY_WARNING,
+                message=(
+                    f"同一张表的【预览】列用了 {len(seen_sizes)} 种不同尺寸：{detail}。"
+                    "缩略图尺寸应当**按行文字高度估一个统一值，全表一致**——"
+                    "混用会让行高参差，看起来像坏了。请统一成同一个 `--preview-width` "
+                    "重新获取（估不出就用缺省，不传即可）。"
+                ),
+                line=table.start_line,
+                snippet=row_snippet(table.header),
+            )
+        )
 
     if table.rows and rows_with_image == 0:
         violations.append(

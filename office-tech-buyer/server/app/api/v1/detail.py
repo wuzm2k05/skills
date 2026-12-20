@@ -21,7 +21,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from ...config import SOURCE_NAMES, settings
 from ...services.maishou88 import UpstreamError, maishou
-from ...services.preview import preview_probe
+from ...services.preview import preview_probe, snap_width
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,31 @@ router = APIRouter(tags=["detail"])
 def _allowed_widths() -> list[int]:
     """允许的 ``preview_width`` 取值；配置为空时退回缺省值，避免把接口关死。"""
     return settings.preview_widths or [settings.preview_width]
+
+
+def _resolve_width(requested: int | None) -> int:
+    """把请求的边长定成一个**实际可用**的值；离谱的请求抛 400。
+
+    支持集是服务端实测出来的（各 CDN 接受度不同），调用方不该背这张表。所以：
+    - 缺省 → ``preview_width``（24 ≈ 一行文字高，本 skill 的表格模板里正好）；
+    - 在支持集里 → 按请求来；
+    - 不在集里但在合理范围内（如 28/44/56）→ **就近吸附**（见 ``preview.snap_width``），
+      并在响应里如实回报实际尺寸；
+    - 超出合理范围（1px / 100000px）→ 400，不做吸附。
+    """
+    if requested is None:
+        return settings.preview_width
+    snapped = snap_width(requested, _allowed_widths())
+    if snapped is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"preview_width={requested} 超出支持范围（{settings.preview_width_min}~"
+                f"{settings.preview_width_max}）；可选值："
+                + "、".join(str(w) for w in _allowed_widths())
+            ),
+        )
+    return snapped
 
 
 async def _load_detail(goods_id: str, source: int) -> tuple[dict[str, Any], list[str]]:
@@ -82,9 +107,10 @@ async def detail(
     preview_width: int | None = Query(
         None,
         description=(
-            "缩略图边长（px）。缺省取服务端配置（24，对应 WorkBuddy 这类不支持行内 HTML "
-            "的宿主）。**只接受服务端已实测过的取值**，其余返回 400——这个参数是调用方可控"
-            "的维度，放开等于放大探测流量与缓存基数。"
+            "缩略图边长（px）。**调用方按行文字高度估一个统一值传进来**"
+            "（24px≈一行文字高），服务端不管前端是谁。缺省取服务端配置 24。"
+            "取值不在服务端的支持集里时会**就近吸附**（如 28→30、96→100），并在 "
+            "`data.preview.width` 里回报**实际**尺寸；超出合理范围（16~320）才返回 400。"
         ),
     ),
 ) -> dict[str, Any]:
@@ -98,16 +124,11 @@ async def detail(
       两次调用的取值可以不同，调用方不应据此做缓存或断言。
     - **探测失败绝不影响 ``buy_url``**：图片取不到只是少一列图，链接是用户下一步就要
       点的东西，两者必须解耦（原实现两次上游调用也是"失败互不影响"）。
+    - **尺寸由调用方按行文字高度估**：``preview_width`` 缺省 24（≈一行文字高）。
+      **同一张表要统一用一个值**——混用会让行高参差。不在支持集里的值会**就近吸附**，
+      实际用哪个尺寸在 ``data.preview.width`` 里回报：**按那个字段渲染/布局，不要按请求值**。
     """
-    width = preview_width if preview_width is not None else settings.preview_width
-    if width not in _allowed_widths():
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"preview_width={width} 不受支持，可选值："
-                + "、".join(str(w) for w in _allowed_widths())
-            ),
-        )
+    width = _resolve_width(preview_width)
 
     warnings: list[str] = []
 

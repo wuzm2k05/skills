@@ -232,20 +232,35 @@ class Settings:
     )
 
     # ---- 商品缩略图（preview） ----
-    #: 缺省缩略图边长。**24 是宿主限制的默认值**（WorkBuddy 不支持行内 HTML，
-    #: 尺寸没法靠标签控制，只能让图片本身就是小的），不是业务常量；能自己控尺寸的
-    #: 宿主可以按请求传 ``preview_width``。
+    #: 缺省缩略图边长。取 **24 ≈ 一行文字高**——本 skill 的输出模板是表格，缩略图占
+    #: 表格一格，24px 与一行文字齐平，不会把行撑高。
+    #: 调用方（skill 端）可按行文字高度传 ``preview_width`` 覆盖；不传就是它。
+    #: 受众是**服务端运维**（我们），不是端用户——端用户没有配置这一步。
     preview_width: int = field(
         default_factory=lambda: _int("OFFICE_BUYER_PREVIEW_WIDTH", 24)
     )
-    #: ``preview_width`` 的允许取值。只放**已实测**的尺寸，其余一律 400：
-    #: 这个参数是可被调用方控制的维度，放开就等于把缓存基数与出口流量放大。
-    #: 24 已在生产 CDN 上实测（295 条候选，通过率 97.3%）；更大尺寸尚未实测，
-    #: 需要时再逐个验证后加进来。
+    #: ``preview_width`` 的允许取值。**按实测通过集给默认值**，一次覆盖到 320px，
+    #: 常用尺寸都在里面，不必每接一个新前端都来改服务端配置。
+    #:
+    #: 实测依据（真实生产 CDN，逐个校验真实像素而非只看状态码）：
+    #: 这四个 host 在 **16~320 之间全部精确命中** ``size×size``（含 160/200/320 等
+    #: 大尺寸）；唯一例外是 alicdn 有一份"预设尺寸白名单"，**28 / 44 / 56 / 192 /
+    #: 256 / 512 会给 400** —— 这些值由 ``preview.snap_width()`` 就近吸附到可用尺寸，
+    #: 不会变成取不到图的失败。
+    #:
+    #: 仍然保留白名单（而不是"任意正整数"）：这个参数是可被调用方控制的维度，
+    #: 完全放开等于把缓存基数与出口流量放大——每个新数值都是一套新的缓存键与探测。
     preview_widths: list[int] = field(
         default_factory=lambda: [
             int(item)
-            for item in _list("OFFICE_BUYER_PREVIEW_WIDTHS", ("24",))
+            for item in _list(
+                "OFFICE_BUYER_PREVIEW_WIDTHS",
+                (
+                    "16", "20", "24", "30", "32", "36", "40",
+                    "48", "50", "60", "64", "72", "80", "90",
+                    "100", "120", "128", "160", "200", "320",
+                ),
+            )
             # 三个条件缺一不可，别简化成 ``item.isdigit()``：
             #   * ``isdigit()`` 对 Unicode 数字返回 True，但 ``int()`` 未必收得下——
             #     实测 ``"²".isdigit()`` 为 True 而 ``int("²")`` 抛 ValueError，
@@ -255,6 +270,15 @@ class Settings:
             #     而 ``_dims_ok`` 对 (0,0) 恒为 False，等于把所有图都判失败。
             if item.strip().isascii() and item.strip().isdigit() and int(item.strip()) > 0
         ]
+    )
+    #: 允许请求的边长**范围**（在 ``preview_widths`` 之外再加一道界）。
+    #: 调用方传一个白名单外的值时会先就近吸附（见 ``preview.snap_width``）；
+    #: 超出这个范围的离谱值（1px / 100000px）直接拒，不做吸附。
+    preview_width_min: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_PREVIEW_WIDTH_MIN", 16)
+    )
+    preview_width_max: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_PREVIEW_WIDTH_MAX", 320)
     )
     #: 单次探测的超时。比上游超时紧得多：``detail`` 的响应里装着用户马上要点的
     #: ``buy_url``，不能为了一张缩略图再等十几秒。超时即降级为纯文字。

@@ -510,6 +510,81 @@ class TestBuildPreview:
         assert "img.alicdn.com" not in str(reason)
 
 
+class TestSnapWidth:
+    """**尺寸就近吸附**：前端可能是豆包、WorkBuddy 或别的，都不该去背 CDN 的尺寸表。
+
+    实测 alicdn 有一份预设尺寸白名单（28 / 44 / 56 / 192 / 256 / 512 会 400），
+    而 16~320 之间其它值都精确命中。宿主声明一个被 CDN 拒的尺寸时，服务端给它
+    最接近的可用值，并**如实回报实际用了哪个**——总比"这一行没图"好。
+    """
+
+    ALLOWED = [16, 20, 24, 30, 32, 36, 40, 48, 50, 60, 64, 72, 80, 90, 100, 120, 128, 160, 200, 320]
+
+    def test_exact_values_pass_through(self) -> None:
+        for width in self.ALLOWED:
+            assert preview.snap_width(width, self.ALLOWED) == width
+
+    @pytest.mark.parametrize(
+        ("requested", "expected"),
+        [
+            (25, 24),   # 贴近下限，取较小可用值
+            (26, 24),
+            (28, 30),   # alicdn 拒 28 → 30（+7%）
+            (44, 40),   # alicdn 拒 44 → 40（−9%）
+            (56, 60),   # alicdn 拒 56 → 60（+7%）
+            (96, 100),  # 非白名单值 → 100
+            (150, 160),
+            (192, 200),
+            (256, 200),  # 支持集里没有 256，取最近
+        ],
+    )
+    def test_reasonable_values_snap(self, requested: int, expected: int) -> None:
+        assert preview.snap_width(requested, self.ALLOWED) == expected
+
+    def test_distance_tie_prefers_smaller(self) -> None:
+        """距离相同时取**较小**的那个：宁可略小，也不要把表格撑宽。"""
+        # 16 与 20 的中点是 18；若实现取较大值会得到 20
+        assert preview.snap_width(18, [16, 20]) == 16
+
+    @pytest.mark.parametrize("width", [0, 1, 8, 9, 321, 400, 9999])
+    def test_out_of_range_returns_none(self, width: int) -> None:
+        """超出合理范围不做吸附——吸附只对"合理但 CDN 不认"的值有意义。"""
+        assert preview.snap_width(width, self.ALLOWED) is None
+
+    def test_empty_allowed_falls_back_to_default(self) -> None:
+        """支持集为空时退回缺省尺寸，不能返回 None 把所有请求都判失败。"""
+        assert preview.snap_width(24, []) == preview.settings.preview_width
+
+    def test_snapped_width_is_what_gets_requested(self) -> None:
+        """吸附必须真的改变发出的请求——只吸附不生效等于没做。"""
+        pic, build = _prepare("https://img.alicdn.com/bao/x.jpg")
+        candidates = build(pic, 30)          # 被吸附到的值
+        assert candidates[0].endswith("_30x30.jpg")
+
+
+class TestScaledByteCap:
+    """字节数上限**按尺寸放大**——否则白名单开了大尺寸却给不出图。
+
+    实测同一张 alicdn 图：24px = 0.8KB、128px = 10KB、**320px = 46KB**。
+    写死 32KB 时请求 320px 会被判 ``too_large``（线上实测确实如此）。
+    真正的硬证据是逐条读图片头确认 ``size×size``；字节数只是省流量的粗筛，
+    所以宁可宽松。
+    """
+
+    @pytest.mark.parametrize(
+        ("width", "expected_floor"),
+        [(16, 32768), (24, 32768), (48, 32768), (128, 32768)],
+    )
+    def test_small_sizes_keep_the_floor(self, width: int, expected_floor: int) -> None:
+        assert preview.max_bytes_for(width) == expected_floor
+
+    def test_large_sizes_scale_up(self) -> None:
+        assert preview.max_bytes_for(200) > 32768
+        assert preview.max_bytes_for(320) > 32768
+        # 320px 实测 46KB，上限必须高于它，否则合法缩略图被判 too_large
+        assert preview.max_bytes_for(320) > 46 * 1024
+
+
 class TestConcurrencyLimit:
     async def test_semaphore_bounds_inflight_requests(self) -> None:
         """探测有独立并发上限：打太密会被 CDN 当爬虫封，届时所有图都会取不到。"""

@@ -199,6 +199,19 @@ class Settings:
         default_factory=lambda: _float("OFFICE_BUYER_UPSTREAM_MIN_INTERVAL", 0.15)
     )
 
+    #: ``POST /detail/batch`` 里"同时在飞的商品行数"上限。
+    #:
+    #: **独立于 ``upstream_concurrency``**：那个限的是对上游的总出口速率（所有行共享），
+    #: 这个限的是一次批量同时压多少行。两个都要有——只留前者的话，一次 20 行的批量会
+    #: 先瞬间创建 20 个协程各持一个上游请求去抢 5 个名额，下游延迟被拉长且难以定位；
+    #: 只留后者则批量仍可能打穿上游限速。
+    #:
+    #: 取 5：与 ``upstream_concurrency`` 同量级，让"行级并发"不至于比出口能力还宽；
+    #: 20 行按 5 行一波，共 4 波，实测单批 ≈ 2~3s。
+    detail_batch_concurrency: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_DETAIL_BATCH_CONCURRENCY", 5)
+    )
+
     # ---- 业务策略 ----
     max_related_queries: int = field(
         default_factory=lambda: _int("OFFICE_BUYER_MAX_RELATED_QUERIES", 2)

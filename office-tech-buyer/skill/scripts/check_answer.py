@@ -24,7 +24,7 @@
 第 5 项的判定是**语法层面**的：只检查 URL 是否带有已登记的 CDN 缩略图变形标记、尺寸是否
 在允许范围内。它**证明不了**那张图真的是缩略图——实测有 CDN 对不认识参数静默返回原图
 （HTTP 200 + 原图字节）。真正的保证来自**服务端的 `preview` 探测**（`app/services/preview.py`）：
-它逐条读图片头确认像素，只有通过校验的地址才会出现在 `detail` 的 `data.preview` 里。
+它逐条读图片头确认像素，只有通过校验的地址才会出现在 `detail-batch` 的 `data.preview` 里。
 分工是：**服务端决定"这张图能不能用"（`data.preview` 非 null 即可用），
 本脚本负责"有没有按规矩写进表格"。**
 
@@ -433,7 +433,7 @@ def check_preview(table: Table) -> list[Violation]:
         return violations
 
     template = (
-        "缩略图要用该行 `detail` 返回的 `data.preview.url` 直接写进 "
+        "缩略图要用该行 `detail-batch` 返回的 `data.preview.url` 直接写进 "
         "`![商品名](url)`；`data.preview` 为 `null` 的行**不放图片，降级为纯文字**"
         "（不要自己给原图拼变形参数——CDN 对不认识的参数会静默返回原图）。"
     )
@@ -683,7 +683,7 @@ def check_link_column(table: Table) -> list[Violation]:
                     severity=SEVERITY_ERROR,
                     message=(
                         f"【购买链接】列是占位符（{trim(cell)}），不是真实链接。"
-                        "必须用该行 goodsId + source 调 detail 拿到 data.buy_url。"
+                        "必须用该行 goodsId + source 调 detail-batch 拿到 data.buy_url。"
                     ),
                     line=line_no,
                     snippet=row_snippet(cells),
@@ -695,7 +695,7 @@ def check_link_column(table: Table) -> list[Violation]:
                     rule="LINK_UNAVAILABLE",
                     severity=SEVERITY_WARNING,
                     message=(
-                        "【购买链接】列写了「未获取」。规则允许这样写，但请确认不是漏调 detail。"
+                        "【购买链接】列写了「未获取」。规则允许这样写，但请确认不是漏调 detail-batch。"
                     ),
                     line=line_no,
                     snippet=row_snippet(cells),
@@ -876,7 +876,7 @@ def build_instruction(errors: list[Violation]) -> str:
         "写占位符或直接粘长链接；",
         "3) 严禁把链接、淘口令单独列在表格下方或回答末尾——表格外的链接一律要删掉并"
         "填回对应行；",
-        "4) 【预览】列只能写该行 `detail` 返回的 `data.preview.url`（"
+        "4) 【预览】列只能写该行 `detail-batch` 返回的 `data.preview.url`（"
         "`![商品名](url)`）；`data.preview` 为 `null` 的行不放图片、降级为纯文字，"
         "不要自己给原图拼变形参数，也严禁用行内 HTML `<img>`（WorkBuddy 不渲染）；",
         "5) 表格里不要【专票/质保】列——上游不提供开票资质与质保字段，这一列每行都"

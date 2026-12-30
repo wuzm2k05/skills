@@ -90,7 +90,7 @@ SOURCE_LABELS = {
 }
 MAX_PAGE = 50
 
-#: 除 ``search``/``detail`` 自身状态外，只要出现这些标记就以非零码退出
+#: 除 ``search``/``detail-batch`` 自身状态外，只要出现这些标记就以非零码退出
 FATAL_STATUSES = {
     "SERVER_UNREACHABLE",
     "INVALID_JSON",
@@ -175,16 +175,46 @@ def server_url() -> str:
 
 def request(path: str, params: dict[str, str]) -> dict:
     """GET 云端接口并返回解析后的 JSON。"""
-    query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
-    url = f"{server_url()}{API_PREFIX}{path}?{query}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            # 版本号现取自 SKILL.md（见 skill_version），不在这里手写
-            "User-Agent": user_agent(),
-        },
-    )
+    return _request("GET", path, query=params)
+
+
+def request_json(path: str, body: dict) -> dict:
+    """POST 一个 JSON 请求体，返回解析后的 JSON（批量详情用）。"""
+    return _request("POST", path, json_body=body)
+
+
+def _request(
+    method: str,
+    path: str,
+    *,
+    query: dict[str, str] | None = None,
+    json_body: dict | None = None,
+) -> dict:
+    """发一次请求并返回解析后的 JSON。**只在这里构造请求与错误体**。
+
+    错误处理对 GET/POST 是同一套：HTTP 4xx 要变成非零退出码（否则宿主 AI 会把
+    FastAPI 的校验错误体当成"查询结果"渲染），网络失败要给出可操作的 hint。
+
+    **只发一次请求、逐个新建连接**：本脚本每次运行都是新进程，连接池留不到下一次，
+    所以"复用连接"在这里没有意义；真正的省时靠 `detail-batch` 把 N 行压成 1 次调用。
+    """
+    url = f"{server_url()}{API_PREFIX}{path}"
+    data: bytes | None = None
+    headers = {
+        "Accept": "application/json",
+        # 版本号现取自 SKILL.md（见 skill_version），不在这里手写
+        "User-Agent": user_agent(),
+    }
+    if method == "GET":
+        query_string = urllib.parse.urlencode(
+            {k: v for k, v in (query or {}).items() if v is not None}
+        )
+        url = f"{url}?{query_string}"
+    else:
+        data = json.dumps(json_body or {}, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
@@ -250,34 +280,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--page", type=page_arg, default="1", help=f"页码，默认 1（上限 {MAX_PAGE}）"
     )
 
-    detail_parser = sub.add_parser("detail", help="查询商品详情与购买链接")
-    detail_parser.add_argument("--id", required=True, help="商品 ID（search 结果中的 goodsId）")
-    detail_parser.add_argument(
-        "--source",
-        type=source_arg,
-        required=True,
-        help="渠道来源，必须与 search 结果中的 source 一致",
+    detail_batch = sub.add_parser(
+        "detail-batch",
+        help="批量查询商品详情与购买链接（**一次回答只调这一次**）",
     )
-    detail_parser.add_argument(
-        "--pic-url",
-        default=None,
+    detail_batch.add_argument(
+        "--items",
+        type=items_arg,
+        required=True,
         help=(
-            "该行 search 结果里的 items[].picUrl，原样传入。它是云端构造缩略图的输入"
-            "（部分渠道的详情接口未授权、拿不到图片地址，不传这些渠道就没有缩略图）。"
-            "**务必传**，但故意不是必填：漏传只应让该行没有图片，绝不能连购买链接一起失败。"
-            "云端会把它当不可信输入过白名单校验，本地不要做任何处理。"
+            "一个 JSON 数组，每项是 search 结果里要写进表格的一行："
+            '`[{"source":1,"id":"...","pic_url":"..."}, ...]`。'
+            "**必须把所有要渲染的行一次性传进来**（单批上限 20 行，超过请分多次调用，"
+            "不要退化成逐行调用——那样宿主 AI 要停下推理 N 轮，一次问答会拖到分钟级）。"
+            "`pic_url` 是该行 items[].picUrl，原样传入、务必传，但故意不是必填："
+            "漏传只让该行没有图片，绝不会连购买链接一起失败。"
         ),
     )
-    detail_parser.add_argument(
+    detail_batch.add_argument(
         "--preview-width",
         type=preview_width_arg,
         default=None,
         help=(
-            "缩略图边长（px）。**按行文字高度估算，全表统一**——先看将要写进表格的各行"
-            "占几行文字（24px≈一行），取**最高的那一行**作为统一值（最多 2 行→48，"
-            "3 行→64），然后把这个值传给每一行。不传则用服务端缺省 24。"
-            "取值不在服务端支持集里会就近吸附（96→100），**实际尺寸看返回的 "
-            "data.preview.width**。支持范围用 `meta` 子命令查。"
+            "缩略图边长（px），**整批统一**——按将要写进表格的各行占几行文字估算，"
+            "取最高的那一行当作全表统一值（24px≈一行，最多 2 行→48，3 行→64）。"
+            "不传则用服务端缺省 24。不在支持集里的值会就近吸附（96→100），"
+            "**实际尺寸看返回顶层的 preview_width**（每行 data.preview.width 同值）。"
+            "支持范围用 `meta` 子命令查。"
         ),
     )
 
@@ -293,32 +322,62 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def items_arg(value: str) -> list[dict]:
+    """``--items`` 校验器：必须是对象数组，且每项含可用的 ``source`` 与 ``id``。
+
+    本地只做**形状**校验（这是"参数能不能发出去"的问题）。渠道白名单与尺寸支持集
+    仍由服务端持有，本地不抄——理由同 ``preview_width_arg`` 的说明。
+    """
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(
+            f"--items 必须是合法 JSON，解析失败：{exc}。"
+            '形如 \'[{"source":1,"id":"X","pic_url":"https://..."}]\''
+        )
+    if not isinstance(parsed, list) or not parsed:
+        raise argparse.ArgumentTypeError("--items 必须是非空的 JSON 数组（至少一行）")
+    rows: list[dict] = []
+    for index, row in enumerate(parsed):
+        if not isinstance(row, dict):
+            raise argparse.ArgumentTypeError(f"--items 第 {index + 1} 项不是 JSON 对象")
+        row = dict(row)
+        if "source" not in row or str(row["source"]).strip() == "":
+            raise argparse.ArgumentTypeError(f"--items 第 {index + 1} 项缺少 source")
+        if not str(row.get("id") or "").strip():
+            raise argparse.ArgumentTypeError(f"--items 第 {index + 1} 项缺少 id")
+        # 传进来的就原样保留（含 pic_url）；多带字段也无所谓——服务端只认这三个
+        rows.append(
+            {
+                "source": row["source"],
+                "id": str(row["id"]),
+                "pic_url": row.get("pic_url"),
+            }
+        )
+    return rows
+
+
 def dispatch(args: argparse.Namespace) -> dict:
     if args.command == "search":
         return request(
             "/search",
             {"keyword": args.keyword, "source": str(args.source), "page": str(args.page)},
         )
-    if args.command == "detail":
-        params = {
-            "id": args.id,
-            "source": str(args.source),
-            # 云端据此构造并校验缩略图；它不是客户端的业务字段，只是原样转发
-            "pic_url": args.pic_url,
-        }
+    if args.command == "detail-batch":
+        body: dict[str, object] = {"items": args.items}
         # 尺寸由调用方按行文字估算后声明；不给就让服务端用缺省值（24）。
         # **这里只管透传**：合法性与范围由服务端判（那是平台知识，本地不抄）。
         width = getattr(args, "preview_width", None)
         if width is not None:
-            params["preview_width"] = width
-        return request("/detail", params)
+            body["preview_width"] = int(width)
+        return request_json("/detail/batch", body)
     if args.command == "unmatched":
         return request("/consumable/unmatched", {"limit": "200"})
     if args.command == "meta":
         return request("/meta", {})
     return {
         "status": "NO_COMMAND",
-        "message": "请指定子命令：search / detail / unmatched / meta",
+        "message": "请指定子命令：search / detail-batch / unmatched / meta",
         "server": server_url(),
     }
 

@@ -46,14 +46,43 @@ uv run python -m app.main
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
 | GET | `/api/v1/search` | 品类识别 + 主设备/耗材/配件并发比价 |
-| GET | `/api/v1/detail` | 购买链接、淘口令、以及**已校验的缩略图**（`data.preview`） |
+| POST | `/api/v1/detail/batch` | **客户端唯一入口**：一次取回最多 20 行的购买链接、淘口令与**已校验的缩略图**（`results[].data.preview`） |
+| GET | `/api/v1/detail` | 单条详情，**兼容保留**（skill 端已不再使用，见下） |
 | GET | `/api/v1/consumable/unmatched` | 未命中关键词统计（运维） |
 | POST | `/api/v1/consumable/reload` | 热重载 `app/data/*.json`（运维） |
 | GET | `/api/v1/ops/api-log/stats` | **API 访问日志统计**：调用量、Top 查询词、独立 IP 数（运维） |
 | GET | `/api/v1/ops/api-log/search` | **按关键词/商品 ID 检索调用记录**（已脱敏，运维） |
 | GET | `/health` | 健康检查（含映射表条数、两份日志的路径与滚动状态） |
 
-### `detail` 的两个可选参数
+> **为什么批量是客户端唯一入口**：宿主 AI 每调一次工具就要停下推理一轮，逐行调用会把
+> 一次问答拖成 N 轮往返（实测一次 15 行的回答在客户端侧约 2 分钟，其中绝大部分是轮次
+> 之间的推理空隙，而不是请求本身）。所以 skill 端**只暴露** `detail-batch`
+> （`skill/scripts/main.py` 里没有 `detail` 子命令），单条 `GET /detail` 保留供既有外部
+> 调用方与测试使用，两边共用同一段逐行逻辑（`detail._resolve_row`），契约不会漂移。
+
+### `detail/batch` 请求与响应
+
+```bash
+curl -X POST "http://localhost:11443/api/v1/detail/batch" \
+  -H 'Content-Type: application/json' \
+  -d '{"preview_width":48,"items":[
+        {"source":2,"id":"123456789","pic_url":"https://img14.360buyimg.com/..."},
+        {"source":1,"id":"NB0b...","pic_url":"https://img.alicdn.com/..."}]}'
+```
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `items` | 1~20 行，每行 `{source, id, pic_url}`，与单条接口的三个查询参数一一对应。上限 20，超出返回 **400** 并提示分批（刻意不做服务端分批：那样响应与请求就不再一一对应）。 |
+| `preview_width` | **整批统一**的缩略图边长，缺省 24。刻意不支持逐行不同宽度——混用会让表格行高参差。吸附后的实际值在顶层 `preview_width` 回报。 |
+| `results[]` | **顺序与请求 `items` 完全对应**（内部并发不影响顺序）。每项与单条 `GET /detail` 的响应体**完全同构**。 |
+| `count` / `succeeded` / `failed` | 汇总。**单行失败不影响整批**：那一行 `status` 为 `UPSTREAM_ERROR`（或 `INTERNAL_ERROR`）、`data` 为 `null`，整批仍是 200。 |
+
+并发有两道独立的闸：`detail_batch_concurrency`（同时在飞的行数，默认 5）与各行内部仍然
+复用的 `upstream_concurrency` / `preview_concurrency`（对外出口速率）。
+
+### 详情行的两个可选参数
+
+（单条 `GET /detail` 与 `detail/batch` 里的每一行语义相同。）
 
 | 参数 | 为什么需要 |
 | :--- | :--- |
@@ -69,11 +98,12 @@ curl "http://localhost:11443/api/v1/search?keyword=%E6%83%A0%E6%99%AE%20M126a&so
 # 关键词未命中（写入 logs/unmatched.log，返回 matched=false）
 curl "http://localhost:11443/api/v1/search?keyword=%E6%9C%AA%E7%9F%A5%E5%86%B7%E9%97%A8%E8%AE%BE%E5%A4%87%E5%9E%8B%E5%8F%B70123"
 
-# 商品详情：含已校验的缩略图 preview；为 null 表示该行降级为纯文字
+# 商品详情（批量，最多 20 行）：含已校验的缩略图 preview；为 null 表示该行降级为纯文字
 # pic_url 取自 search 结果的 items[].picUrl（京东等未授权渠道必须传，否则没有缩略图）
-curl "http://localhost:11443/api/v1/detail?source=2&id=123456789&pic_url=https%3A%2F%2Fimg14.360buyimg.com%2F..."
+curl -X POST "http://localhost:11443/api/v1/detail/batch" -H 'Content-Type: application/json' \
+  -d '{"preview_width":48,"items":[{"source":2,"id":"123456789","pic_url":"https://img14.360buyimg.com/..."}]}'
 
-# 指定缩略图边长（缺省 24；不在支持集里的值会就近吸附，超出 16~320 才 400）
+# 单条（兼容保留；skill 端不再使用）
 curl "http://localhost:11443/api/v1/detail?source=2&id=123456789&preview_width=48"
 ```
 
@@ -190,11 +220,11 @@ curl "http://localhost:11443/api/v1/detail?source=2&id=123456789&preview_width=4
 > `logs/unmatched.log`（路径见 `/health`）或看 `/api/v1/consumable/unmatched` 的统计。
 
 > ⚠️ **`pic_url` 也不返回了**（原 skill 端 `thumb.py` 已迁入服务端）。它唯一的用途是
-> "构造缩略图地址"，而这件事现在由服务端在 `detail` 内完成（`data.preview`）。
+> "构造缩略图地址"，而这件事现在由服务端在详情接口内完成（`data.preview`）。
 > 少了这个字段，客户端**在结构上就不可能**把 800×800 的原图写进表格——过去这条规则
 > 是靠四处文档加一个检查器在拦，现在靠字段不存在。
 
-### `detail` 的 `preview` 字段
+### 详情行的 `preview` 字段
 
 ```jsonc
 {
@@ -233,7 +263,7 @@ server/
 │   │   ├── deps.py                # 客户端真实 IP 解析
 │   │   └── v1/
 │   │       ├── search.py          # 搜索路由（并发多查询）
-│   │       ├── detail.py          # 详情路由（购买链接 / 淘口令 / 缩略图）
+│   │       ├── detail.py          # 详情路由：POST /detail/batch + 兼容的 GET /detail
 │   │       └── consumable.py      # 未命中统计与映射表热重载（运维）
 │   ├── services/
 │   │   ├── maishou88.py           # 上游封装：重试/限流/请求头/清洗
@@ -262,6 +292,7 @@ server/
 │   ├── conftest.py                # 公共夹具（打桩上游 + ASGI 客户端）
 │   ├── test_search.py             # 搜索接口：命中/未命中/降级/校验
 │   ├── test_detail.py             # 详情接口、链接解析与缩略图探测
+│   ├── test_detail_batch.py       # 批量详情：行序对齐、单行失败隔离、并发闸门
 │   ├── test_category_engine.py    # 映射匹配与单价换算的保守性
 │   └── smoke_test.py              # 独立端到端冒烟测试（不依赖 pytest）
 ├── document/
@@ -347,9 +378,10 @@ unmatched.log  →  unmatched.log.1  →  unmatched.log.2  →  …  →  unmatc
  "queries":2,"count":80,"channels":[1,2,3],
  "query_keywords":["惠普 M126a","惠普 88A 碳粉盒"]}
 
-// detail 一行：
-{"ts":"…","path":"/api/v1/detail","params":{"source":"1","id":"NB0b…","pic_url_host":"img.alicdn.com"},
- "has_link":true,"has_preview":true,"preview_reason":null,"warnings":0}
+// detail/batch 一行（单条 GET /detail 仍是 has_link/has_preview/preview_reason 三个字段）：
+{"ts":"…","path":"/api/v1/detail/batch","params":{"preview_width":"48"},
+ "count":3,"succeeded":3,"failed":0,
+ "has_link":true,"has_preview":true,"preview_reason":null,"warnings":1,"upstream_error":0}
 ```
 
 | 字段 | 说明 |
@@ -359,7 +391,8 @@ unmatched.log  →  unmatched.log.1  →  unmatched.log.2  →  …  →  unmatc
 | `ua` / `host` | 截断。前者用来区分**是哪个宿主**在调用（WorkBuddy / 飞书 / 脚本），后者用来区分品牌域名 |
 | `matched` / `category` / `matched_by` / `match_key` | 仅 `search`：命中与否、识别成什么品类、靠哪张表命中的 |
 | `queries` / `count` / `channels` / `query_keywords` | 仅 `search`：实际执行了几条查询、共多少条商品、**实际覆盖**的渠道、以及派生出的查询词 |
-| `has_link` / `has_preview` / `preview_reason` / `warnings` | 仅 `detail`：有没有拿到链接与缩略图、没拿到图的原因、告警条数 |
+| `has_link` / `has_preview` / `preview_reason` / `warnings` | `detail/batch`：**汇总**语义——`has_link` 只要有任一行成功即为 true，`preview_reason` 取 `null`（全部有图）/ `partial`（部分有图）/ `all_missing`（一张都没有）。单条 `GET /detail` 仍是逐行的原语义。 |
+| `count` / `succeeded` / `failed` / `upstream_error` | 仅 `detail/batch`：本次几行、成功几行、失败几行、其中**上游错误**几行。上游错误单独计数，才能区分"上游挂了"与"渠道未授权、商品没有链接"这两种不同故障。 |
 
 **想直接看"用户查了什么"用这两条**：
 
@@ -384,7 +417,7 @@ jq -c 'select(.matched == false) | {ts, keyword: .params.keyword, count}' logs/a
 jq -r '.ua' logs/api.log | sort | uniq -c | sort -rn
 
 # 缩略图取不到的分布（按原因）
-jq -r 'select(.path|endswith("/detail")) | .preview_reason' logs/api.log | sort | uniq -c
+jq -r 'select(.path|endswith("/detail/batch")) | .preview_reason' logs/api.log | sort | uniq -c
 ```
 
 **几个刻意的取舍**（都有理由，改动前请先看 `app/services/api_log.py` 的模块 docstring）：
@@ -429,13 +462,14 @@ jq -r 'select(.path|endswith("/detail")) | .preview_reason' logs/api.log | sort 
 | `OFFICE_BUYER_UPSTREAM_MIN_INTERVAL` | `0.15` | 上游最小请求间隔（秒），防限流 |
 | `OFFICE_BUYER_MAX_RELATED_QUERIES` | `2` | 每次搜索最多附加的关联查询数 |
 | `OFFICE_BUYER_MAX_ITEMS_PER_QUERY` | `40` | 每条查询返回的商品上限（见下方说明） |
+| `OFFICE_BUYER_DETAIL_BATCH_CONCURRENCY` | `5` | `POST /detail/batch` 里"同时在飞的行数"上限。与 `UPSTREAM_CONCURRENCY` 是两道不同的闸：那个限对外出口速率，这个限行级并发 |
 | `OFFICE_BUYER_API_LOG_ENABLED` | `1` | 是否记录 API 访问日志（见 [第 4.3 节](#43-api-访问日志logsapilog回看用户查了什么)） |
 | `OFFICE_BUYER_API_LOG_MAX_BYTES` | `8388608` | API 日志单分片上限（字节） |
 | `OFFICE_BUYER_API_LOG_BACKUP_COUNT` | `5` | API 日志保留的历史分片数 |
 | `OFFICE_BUYER_PREVIEW_WIDTH` | `24` | **服务端全局缺省**缩略图边长（px），受众是服务端运维。24≈一行文字高，不是业务常量。与调用方传入的 `preview_width` 无关（那个按次生效） |
 | `OFFICE_BUYER_PREVIEW_WIDTHS` | 见下行 | **允许**请求的边长（逗号分隔）。默认 20 个值：`16,20,24,30,32,36,40,48,50,60,64,72,80,90,100,120,128,160,200,320`。不在其中的值会**就近吸附**，只有超出 `_MIN`~`_MAX` 才 400 |
 | `OFFICE_BUYER_PREVIEW_WIDTH_MIN` / `_MAX` | `16` / `320` | 允许请求的边长范围；范围外直接 400，不做吸附 |
-| `OFFICE_BUYER_PREVIEW_TIMEOUT` | `3.0` | 单次缩略图探测超时（秒）。紧于上游超时：`detail` 的响应里有用户马上要点的链接 |
+| `OFFICE_BUYER_PREVIEW_TIMEOUT` | `3.0` | 单次缩略图探测超时（秒）。紧于上游超时：详情接口的响应里有用户马上要点的链接 |
 | `OFFICE_BUYER_PREVIEW_CONCURRENCY` | `4` | 探测并发上限。**独立于上游信号量**，打太密会被当作爬虫封 |
 | `OFFICE_BUYER_PREVIEW_CACHE_TTL` | `600` | 探测结论的进程内缓存 TTL（秒），`0` 关闭。**只做优化，不承担正确性** |
 | `OFFICE_BUYER_PREVIEW_CACHE_MAX_ENTRIES` | `4096` | 缓存 LRU 上限（`picUrl` 取值空间等于上游全部商品，必须有上限） |
@@ -634,7 +668,7 @@ uv run python ../skill/scripts/main.py search --keyword="兄弟 DCP-7180DN"
 
 # 5. 详情：应返回 buy_url / preview，且 goodsId 等于传入的 id；
 #    preview 为 null 属正常（该行降级为纯文字），且**不应影响 buy_url**
-uv run python ../skill/scripts/main.py detail --source=2 --id=123456789
+uv run python ../skill/scripts/main.py detail-batch \n  --items='[{"source":2,"id":"123456789","pic_url":"https://img14.360buyimg.com/..."}]'
 
 # 6. 未命中统计
 uv run python ../skill/scripts/main.py unmatched

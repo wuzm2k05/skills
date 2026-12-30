@@ -90,31 +90,54 @@ uv run scripts/main.py search --source=2 --keyword='奔图 P2200' --page=2
 > ⚠️ 别把 `--source=99` 之类当成"扩大覆盖"：服务端不校验具体渠道值，旧版会把非法值当成
 > 一次正常查询、静默返回 0 条结果，让回答写成"未检索到商品"。现在这种参数在本地直接报错。
 
-### 查询购买详情
+### 查询购买详情（**一次回答只调这一次**）
 
 ```shell
-uv run scripts/main.py detail --source={source} --id={goodsId} --pic-url='{该行的 picUrl}'
+uv run scripts/main.py detail-batch --preview-width=48 \
+  --items='[{"source":1,"id":"NB0b...","pic_url":"https://img.alicdn.com/..."},
+            {"source":2,"id":"ELTq...","pic_url":"https://img14.360buyimg.com/..."}]'
 ```
 
-`--pic-url` **务必传**：把该行在 `search` 结果里 `items[].picUrl` 的值原样带过来，
-它是云端构造缩略图的输入。
+**必须把所有要写进表格的行一次性传进来**，不要逐行调用——每调一次工具你就要停下推理
+一轮，逐行调用会把一次问答拖到分钟级。单批上限 **20 行**；超过就自己分 2 次调用
+（分 2 批仍然远比逐行快）。
 
-它故意**不是必填**——漏传只应让那一行没有图片，绝不能连购买链接一起失败。云端会把它
-当**不可信输入**过白名单与校验，不合格一律降级为纯文字；客户端不需要也不应该自己处理
-这个 URL。
+- `--items` 每项三个字段，全部来自该行的 `search` 结果：
 
-**尺寸用 `--preview-width` 声明**（见下方「尺寸怎么填」）。
+  | 字段 | 取值 |
+  | :--- | :--- |
+  | `source` | 该行 `items[].source` |
+  | `id` | 该行 `items[].goodsId` |
+  | `pic_url` | 该行 `items[].picUrl`，**原样传入、务必传** |
 
-解析注意：`detail` 返回的 JSON 中，`data.buy_url`（购买链接）、`data.coupon_code`
-（淘口令）与 `data.preview`（缩略图）是核心字段。必须读取完整输出，严禁用 `tail`
-或管道截断，否则可能导致链接遗失。
+- `pic_url` 故意**不是必填**：漏传只应让那一行没有图片，绝不能连购买链接一起失败。
+  它是**不可信输入**，云端会过白名单与校验，不合格一律降级为纯文字；客户端不需要也
+  不应该自己处理这个 URL。
+- **尺寸用 `--preview-width` 声明**（见下方「尺寸怎么填」），整批统一。
+
+**返回结构**：顶层 `count` / `succeeded` / `failed` / `preview_width`，商品在
+`results[]` 里——**顺序与请求完全对应**（按下标回填你的表格行即可）：
+
+```jsonc
+{"status":"OK","preview_width":48,"count":2,"succeeded":2,"failed":0,
+ "results":[{"status":"OK","goodsId":"NB0b...","source":1,"platform":"淘宝/天猫",
+             "warnings":[],"data":{"buy_url":"...","coupon_code":"...",
+             "preview":{"url":"...","width":48}, ...}},
+            {"status":"UPSTREAM_ERROR","data":null,"warnings":["..."], ...}]}
+```
+
+**单行失败不影响其余行**：那一行 `status` 为 `UPSTREAM_ERROR`（或 `INTERNAL_ERROR`）、
+`data` 为 `null`，整批仍是成功返回。该行按"无链接、无图"如实告知用户，其余行照常渲染。
+
+解析注意：`data.buy_url`（购买链接）、`data.coupon_code`（淘口令）与 `data.preview`
+（缩略图）是核心字段。必须读取完整输出，严禁用 `tail` 或管道截断，否则可能导致链接遗失。
 
 `data.goodsId` 是**回填的调用参数**（上游自己返回的 id 常与请求值不同，不要用它去二次查询）。
 
 `data.invoice` / `data.warranty` 与顶层 `invoice_data_available: false` 在当前数据源下没有任何意义，绝对不要使用。
 
-`data.pic_url` **不下发**——原图地址只是"构造缩略图地址"的原料，这件事由服务端在 `detail`
-内完成（`data.preview`），所以原图地址不再外传，也就没有"退回原图"这个选项了。
+`data.pic_url` **不下发**——原图地址只是"构造缩略图地址"的原料，这件事由服务端完成
+（`data.preview`），所以原图地址不再外传，也就没有"退回原图"这个选项了。
 
 ### 查询配套耗材（品牌 + 产品名 + 耗材类别词，**不带型号**）
 
@@ -155,9 +178,9 @@ uv run scripts/main.py search --source=0 --keyword='戴尔 服务器 硬盘托�
 两轮兜底的完整走法（含"第一轮怎么读品牌"、"两轮都搜不到官方款时怎么如实收口"），见
 `references/answer-rules.md` 第 1 节。
 
-### 商品缩略图（随 detail 返回，无需本地处理）
+### 商品缩略图（随 detail-batch 返回，无需本地处理）
 
-缩略图**不是**客户端的事：`detail` 返回的 `data.preview` 就是**已经逐条校验过**的
+缩略图**不是**客户端的事：`detail-batch` 每行返回的 `data.preview` 就是**已经逐条校验过**的
 缩略图地址（`{"url": ..., "width": N}`），直接写进表格即可：
 
 ```
@@ -180,8 +203,8 @@ uv run scripts/main.py search --source=0 --keyword='戴尔 服务器 硬盘托�
 | 最多 2 行 | 48 |
 | 最多 3 行 | 64 ~ 72 |
 
-**三条硬规矩**：① 先定尺寸再逐行调 `detail`，且**每行传同一个值**；② **全表统一**
-（一行 24、一行 64 看起来就是坏的）；③ **上限 100**。
+**三条硬规矩**：① **先定尺寸，再发那一次 `detail-batch`**（尺寸是它的入参，定完就没法改）；
+② **全表统一**（一行 24、一行 64 看起来就是坏的）；③ **上限 100**。
 
 **完整判据与理由见 `references/answer-rules.md` 第 2.0 节**——包括为什么必须全表统一
 （表格行高 = 该行各单元格高度的最大值）、为什么取最高行、以及尺寸表为什么从云端查。
@@ -225,7 +248,7 @@ export OFFICE_BUYER_SERVER_URL='http://localhost:11443'
 - **【购买链接】紧随【预览】列，不得放在最后一列**：列序固定为
   `预览 | 购买链接 | 平台 | 店铺类型 | 价格 | 核心特征/备注`。
   表格一宽，最后一列最先被截在可视区外，用户就点不到链接了；把最长的备注列放最后。
-- **缩略图来自 `detail`，不在本地构造**：`detail` 的 `data.preview` 是已校验过的
+- **缩略图来自 `detail-batch`，不在本地构造**：`data.preview` 是已校验过的
   地址（`{"url": ..., "width": N}`），直接写 `![商品名](url)`；为 `null` 时
   **该行降级为纯文字**，**不许退回原图**。
   详见 `references/answer-rules.md` 第 2.0 节。
@@ -241,4 +264,4 @@ export OFFICE_BUYER_SERVER_URL='http://localhost:11443'
 服务，`scripts/check_answer.py` 是纯本地的格式自检器，只读取你传给它的回答文本
 （`--text` / stdin）或你指定的文件（`--file`）。
 
-商品缩略图也不再需要本地处理——它随 `detail` 的 `data.preview` 返回（见上）。
+商品缩略图也不再需要本地处理——它随 `detail-batch` 的 `data.preview` 返回（见上）。

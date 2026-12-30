@@ -48,7 +48,7 @@ uv run python -m app.main
 | GET | `/api/v1/search` | 品类识别 + 主设备/耗材/配件并发比价 |
 | POST | `/api/v1/detail/batch` | **客户端唯一入口**：一次取回最多 20 行的购买链接、淘口令与**已校验的缩略图**（`results[].data.preview`） |
 | GET | `/api/v1/detail` | 单条详情，**兼容保留**（skill 端已不再使用，见下） |
-| GET | `/api/v1/consumable/unmatched` | 未命中关键词统计（运维） |
+| GET | `/api/v1/consumable/unmatched` | 未命中关键词统计（**运维，不在 skill 端暴露**，用 curl 直调服务端） |
 | POST | `/api/v1/consumable/reload` | 热重载 `app/data/*.json`（运维） |
 | GET | `/api/v1/ops/api-log/stats` | **API 访问日志统计**：调用量、Top 查询词、独立 IP 数（运维） |
 | GET | `/api/v1/ops/api-log/search` | **按关键词/商品 ID 检索调用记录**（已脱敏，运维） |
@@ -670,8 +670,8 @@ uv run python ../skill/scripts/main.py search --keyword="兄弟 DCP-7180DN"
 #    preview 为 null 属正常（该行降级为纯文字），且**不应影响 buy_url**
 uv run python ../skill/scripts/main.py detail-batch \n  --items='[{"source":2,"id":"123456789","pic_url":"https://img14.360buyimg.com/..."}]'
 
-# 6. 未命中统计
-uv run python ../skill/scripts/main.py unmatched
+# 6. 未命中统计（运维端点，**不在 skill 端暴露**——用 curl 直接调服务端）
+curl "http://localhost:11443/api/v1/consumable/unmatched?limit=200"
 ```
 
 ## 9. 维护映射表

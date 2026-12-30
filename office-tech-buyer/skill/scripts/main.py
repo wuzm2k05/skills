@@ -310,7 +310,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    sub.add_parser("unmatched", help="查看云端未命中关键词日志统计（运维用）")
     sub.add_parser(
         "meta",
         help=(
@@ -371,13 +370,11 @@ def dispatch(args: argparse.Namespace) -> dict:
         if width is not None:
             body["preview_width"] = int(width)
         return request_json("/detail/batch", body)
-    if args.command == "unmatched":
-        return request("/consumable/unmatched", {"limit": "200"})
     if args.command == "meta":
         return request("/meta", {})
     return {
         "status": "NO_COMMAND",
-        "message": "请指定子命令：search / detail-batch / unmatched / meta",
+        "message": "请指定子命令：search / detail-batch / meta",
         "server": server_url(),
     }
 

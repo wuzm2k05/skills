@@ -12,6 +12,9 @@
 
 所有请求头伪装、上游限流、品类与耗材映射、未命中日志落盘都在云端完成。
 仅依赖 Python 标准库（``urllib``），无需安装任何三方包。
+
+**版本号的唯一来源是 ``SKILL.md`` 的 frontmatter**：本脚本每次启动时从中读一次
+（见 ``skill_version()``），不再自己写一份常量——两处手写必然漂移。
 """
 
 from __future__ import annotations
@@ -20,17 +23,56 @@ import argparse
 import io
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from functools import lru_cache
+from pathlib import Path
 
 # 本机自测时改回这台地址（服务端默认监听 11443）
 #DEFAULT_SERVER_URL = "http://localhost:11443"
 DEFAULT_SERVER_URL = "https://api.ninenode.com/api/office-buyer"
 API_PREFIX = "/api/v1"
 TIMEOUT_SECONDS = 60.0
-SKILL_VERSION = "1.3.2"
+
+#: 技能根目录下的 ``SKILL.md`` —— **版本号的唯一来源**。用 ``__file__`` 定位而不是
+#: 当前工作目录：宿主的 cwd 未必是技能根目录（目录布局始终是 ``skill/SKILL.md`` +
+#: ``skill/scripts/main.py``，本地与安装后都一样）。
+SKILL_MD = Path(__file__).resolve().parent.parent / "SKILL.md"
+
+#: 版本号允许出现的字符。UA 是**请求头**，值里一旦有换行就等于让本地文件决定
+#: 发出去的报文长什么样，所以这里先做白名单校验，不合格就当作读不到。
+_VERSION_TOKEN = re.compile(r"^[0-9A-Za-z._+\-]{1,32}$")
+
+
+@lru_cache(maxsize=1)
+def skill_version() -> str:
+    """从 ``SKILL.md`` 的 frontmatter 里读 ``version``；读不到就返回空串。
+
+    **读不到不当错误**：UA 退化成不带版本号的形式，请求照常发出去，退出码不变。
+    版本只是运维看日志时的线索（``logs/api.log`` 的 ``ua`` 字段），不该让"文件缺失 /
+    frontmatter 改写"这类本地问题把查询一起阻断。
+    """
+    try:
+        text = SKILL_MD.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    frontmatter = re.match(r"^---\s*\n(.*?)\n---", text, re.S)  # 只看 frontmatter，别误命中正文
+    if not frontmatter:
+        return ""
+    found = re.search(r"^version\s*:([^\n]*)", frontmatter.group(1), re.M)
+    if not found:
+        return ""
+    value = found.group(1).strip().strip("'\"")
+    return value if _VERSION_TOKEN.match(value) else ""
+
+
+def user_agent() -> str:
+    """请求 UA：标明调用方是技能脚本，并带上 ``SKILL.md`` 里的版本号（拿不到就不带）。"""
+    version = skill_version()
+    return f"office-tech-buyer-skill/{version}" if version else "office-tech-buyer-skill"
 
 #: 合法渠道值。服务端只做 ``ge=0, le=99`` 的宽校验，像 ``--source=99`` 这种非法值
 #: 会被上游当成一次正常查询、静默返回 NO_RESULTS —— 宿主 AI 会据此告诉用户"没搜到"，
@@ -139,7 +181,8 @@ def request(path: str, params: dict[str, str]) -> dict:
         url,
         headers={
             "Accept": "application/json",
-            "User-Agent": f"office-tech-buyer-skill/{SKILL_VERSION}",
+            # 版本号现取自 SKILL.md（见 skill_version），不在这里手写
+            "User-Agent": user_agent(),
         },
     )
     try:

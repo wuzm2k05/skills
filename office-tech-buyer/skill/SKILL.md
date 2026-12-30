@@ -2,13 +2,12 @@
 name: office-tech-buyer
 display_name: "办公设备易采买"
 display_name_en: "Office Tech Buyer"
-description: "专为企业行政、IT运维与办公采购打造的全品类智能化比价工具。支持电脑整机、服务器、打印机、人体工学椅全网底价查询，独家支持【原装 vs 兼容耗材】精准匹配与复印纸/纸品单价换算。"
-description_zh: "【办公采买不踩坑】支持电脑/服务器/打印机/复印纸/办公椅全网比价，智能匹配耗材型号并区分原装与第三方兼容"
+description: "专为企业行政、IT运维与办公采购打造的全品类智能化比价工具。支持电脑整机、服务器、打印机、人体工学椅等办公设备全网底价查询，支持【原装 vs 兼容耗材】精准匹配与复印纸/纸品单价换算。"
+description_zh: "【办公采买不踩坑】支持电脑/服务器/打印机/复印纸/办公椅等办公设备全网比价，智能匹配耗材型号并区分原装与第三方兼容"
 description_en: "Cross-platform price comparison for office hardware and consumables, with OEM-vs-compatible matching and paper unit-price conversion"
-version: 1.3.5
+version: 1.3.6
 author: 玖结点信息技术有限公司
 icon: "_icon.png"
-homepage: https://github.com/wuzm2k05/skills/office-tech-buyer
 trigger:
   - "办公设备易采买"
   - "办公设备比价"
@@ -48,14 +47,14 @@ metadata:
 
 # 办公设备易采买
 
-用于全网办公设备（电脑整机、服务器、打印机、显示器、人体工学椅）与办公耗材（墨盒/硒鼓、复印纸/文具、扩展配件）的比价查询。
+用于全网办公设备（电脑整机、服务器、打印机、显示器、人体工学椅）与办公耗材（墨盒/硒鼓、复印纸/文具、扩展配件）等办公设备和耗材的比价查询。
 
 ```yaml
 # 渠道参数
-# ⚠️ source=0（"全部"）实测只覆盖 1/2/3 三家，苏宁/唯品会/抖音/快手需要显式指定。
+# ⚠️ source=0（"全部"）只覆盖 1/2/3 三家，苏宁/唯品会/抖音/快手需要显式指定。
 #    覆盖范围以响应里的 channels_covered 为准，不要从该参数推断。
 source:
-  0: 全部（实测仅含 1/2/3）
+  0: 全部
   1: 淘宝/天猫
   2: 京东
   3: 拼多多

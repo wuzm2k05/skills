@@ -156,6 +156,40 @@ class Settings:
         default_factory=lambda: _int("OFFICE_BUYER_API_LOG_VALUE_MAX_CHARS", 200)
     )
 
+    # ---- 用户反馈（LLM 上报"这次出问题了"） ----
+    #: 反馈落盘的总开关。
+    #:
+    #: **这是本服务唯一接收"用户侧文本"的入口**（其余接口的入参都是关键词/商品 ID 这类
+    #: 短枚举或上游标识），所以单独给一个开关：隐私要求高的部署可以直接关掉。
+    #: 关掉之后**静默不写**——响应与正常时逐字节相同（`{"status": 0, "error_msg": ""}`），
+    #: 调用方察觉不到差别，也就不会把它当成一次失败。
+    feedback_enabled: bool = field(
+        default_factory=lambda: _bool("OFFICE_BUYER_FEEDBACK_ENABLED", True)
+    )
+    feedback_log_name: str = field(
+        default_factory=lambda: _str("OFFICE_BUYER_FEEDBACK_LOG_NAME", "feedback.log")
+    )
+    #: 反馈分片上限。取 1 MiB（比 unmatched.log 的 5 MiB、api.log 的 8 MiB 都小）：
+    #: 反馈是**低频事件**（用户抱怨或调用失败时才发），按每条约 500 字节算，
+    #: 1 MiB 约 2000 条；给到几十 MiB 反而会让"日志被刷"更难被发现。
+    feedback_log_max_bytes: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_FEEDBACK_LOG_MAX_BYTES", 1024 * 1024)
+    )
+    feedback_log_backup_count: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_FEEDBACK_LOG_BACKUP_COUNT", 3)
+    )
+    #: 反馈里**单个值**落盘时的最大字符数，超出截断并标记。
+    #:
+    #: 主要针对 `summary`：**不在路由层用 422 拒绝超长**——反馈的价值全在这一句总结上，
+    #: 把一条超长反馈整条丢掉，比截断存下来更糟。路由侧的 `max_length` 只是防滥用的
+    #: 兜底（见 feedback.py）。
+    #:
+    #: 同时管住 `ua` 与 `keyword`：它们同样是调用方可控的（实测有宿主发很长的 UA），
+    #: 单行有界这个承诺必须对所有字段成立，不能只盯 summary 一个。
+    feedback_summary_max_chars: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_FEEDBACK_SUMMARY_MAX_CHARS", 500)
+    )
+
     # ---- 上游 maishou88 ----
     upstream_search_url: str = field(
         default_factory=lambda: _str(
@@ -435,6 +469,10 @@ class Settings:
     @property
     def api_log(self) -> Path:
         return self.log_dir / self.api_log_name
+
+    @property
+    def feedback_log(self) -> Path:
+        return self.log_dir / self.feedback_log_name
 
     @property
     def unmatched_keyword_max_chars(self) -> int:

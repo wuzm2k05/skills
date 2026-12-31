@@ -48,6 +48,7 @@ uv run python -m app.main
 | GET | `/api/v1/search` | 品类识别 + 主设备/耗材/配件并发比价；`source=0` **扇出**查全部渠道（见下） |
 | POST | `/api/v1/detail/batch` | **客户端唯一入口**：一次取回最多 20 行的购买链接、淘口令与**已校验的缩略图**（`results[].data.preview`） |
 | GET | `/api/v1/detail` | 单条详情，**兼容保留**（skill 端已不再使用，见下） |
+| POST | `/api/v1/feedback` | **LLM 上报使用中遇到的问题**（只落盘 `logs/feedback.log`，**没有读取端点**，见 4.4） |
 | GET | `/api/v1/consumable/unmatched` | 未命中关键词统计（**运维，不在 skill 端暴露**，用 curl 直调服务端） |
 | POST | `/api/v1/consumable/reload` | 热重载 `app/data/*.json`（运维） |
 | GET | `/api/v1/ops/api-log/stats` | **API 访问日志统计**：调用量、Top 查询词、独立 IP 数（运维） |
@@ -324,11 +325,13 @@ server/
 │   │   └── v1/
 │   │       ├── search.py          # 搜索路由（并发多查询）
 │   │       ├── detail.py          # 详情路由：POST /detail/batch + 兼容的 GET /detail
+│   │       ├── feedback.py        # 反馈路由：POST /feedback（只落盘，无读取端点）
 │   │       └── consumable.py      # 未命中统计与映射表热重载（运维）
 │   ├── services/
 │   │   ├── maishou88.py           # 上游封装：重试/限流/请求头/清洗
 │   │   ├── preview.py             # 缩略图：CDN 规则 + 像素校验 + 极短 TTL 缓存
 │   │   ├── api_log.py             # API 访问日志：逐次调用落盘 + 聚合统计
+│   │   ├── feedback_log.py        # 反馈日志：**唯一接收用户侧文本**的入口（只写）
 │   │   └── category_engine.py     # 映射匹配、未命中日志、单价换算
 │   └── data/
 │       ├── consumables.json       # 打印机/复合机 → 墨盒/硒鼓/色带映射
@@ -336,7 +339,9 @@ server/
 │       └── paper_spec.json        # 复印纸/文具规格换算表
 ├── logs/
 │   ├── unmatched.log              # 未命中关键词记录（运行时生成）
-│   └── unmatched.log.1 … .N       # 滚动分片（运行时生成）
+│   ├── unmatched.log.1 … .N       # 滚动分片（运行时生成）
+│   ├── api.log                    # API 访问日志（JSONL，运行时生成）
+│   └── feedback.log               # 用户反馈（JSONL，运行时生成，**只写不读**）
 ├── run/                           # 常驻脚本的运行期文件（运行时生成，不入库）
 │   ├── office-buyer.pid           # 守护循环 PID
 │   ├── office-buyer.state         # 本次实例实际使用的端口/地址
@@ -353,6 +358,7 @@ server/
 │   ├── test_search.py             # 搜索接口：命中/未命中/降级/校验
 │   ├── test_detail.py             # 详情接口、链接解析与缩略图探测
 │   ├── test_detail_batch.py       # 批量详情：行序对齐、单行失败隔离、并发闸门
+│   ├── test_feedback.py           # 反馈接口：落盘形态、截断、以及"正文不漏进 api.log"
 │   ├── test_category_engine.py    # 映射匹配与单价换算的保守性
 │   └── smoke_test.py              # 独立端到端冒烟测试（不依赖 pytest）
 ├── document/
@@ -366,14 +372,15 @@ server/
 
 ## 4. 日志
 
-服务会写**两份日志**，职责不同：
+服务会写**三份日志**，职责不同：
 
 | 文件 | 记什么 | 量级 |
 | :--- | :--- | :--- |
 | `logs/unmatched.log` | **只记**映射表未命中的关键词（用于补齐机型） | 小 |
 | `logs/api.log` | **每一次**接口调用（用于回看用户都查了什么） | 大（逐次一行） |
+| `logs/feedback.log` | **LLM 上报的问题总结**（用户抱怨 / 中途出错） | 小（低频事件） |
 
-两份都按大小滚动、路径都从 `/health` 取。
+三份都按大小滚动、路径都从 `/health` 取。
 
 ### 4.1 未命中日志
 
@@ -488,7 +495,9 @@ jq -r 'select(.path|endswith("/detail/batch")) | .preview_reason' logs/api.log |
 - **失败路径也记**：422 / 400 / 404 / 500 同样是一行——"查了什么但没查到"恰恰最该看。
   **空参数值也记**（`"keyword": ""`）：只记非空值的话，看到一行 422 却不知道是哪个参数空的。
 - **`/health`、`/`、`/docs`、`/openapi.json` 不记**：会被探活与浏览器高频轮询，记了只会把真实查询淹没。
-- **不记请求体**：本服务入参都在 query 上，记 body 只有隐私面没有信息量。
+- **不记请求体**：本服务确实有带 body 的接口（`detail/batch`、`feedback`），而 body 里
+  可能出现**用户侧文本**（尤其 `feedback.summary`）。记 body 只有隐私面、没有信息量。
+  这也是"反馈正文不会漏进 `api.log`"的机制所在——**改动这段前请先想清楚**（有回归测试钉着）。
 - **只回聚合、不回原文**：`/ops/api-log/stats` 不含 IP 列表与逐条原文（IP 属可识别信息，
   聚合才是可外发的形态）；`/ops/api-log/search` 的返回行**已脱敏**，不含 IP 与 UA。
 - **可整体关闭**：`OFFICE_BUYER_API_LOG_ENABLED=0`。隐私要求高的部署直接关掉。
@@ -500,6 +509,97 @@ jq -r 'select(.path|endswith("/detail/batch")) | .preview_reason' logs/api.log |
 | `OFFICE_BUYER_API_LOG_MAX_BYTES` | `8388608`（8 MiB） | 单分片上限；比未命中日志大一档（它是逐次调用都写一行） |
 | `OFFICE_BUYER_API_LOG_BACKUP_COUNT` | `5` | 保留的历史分片数（最多约 48 MiB） |
 | `OFFICE_BUYER_API_LOG_VALUE_MAX_CHARS` | `200` | 单个值（关键词 / UA / Host）的落盘上限，超出截断 |
+
+### 4.4 反馈日志（`logs/feedback.log`）：只有 LLM 能提供的那些问题
+
+前两份日志都是**服务端视角**的：它只能反推"用户查了什么、命中没有、多少毫秒"。
+但"**用户抱怨 / 中途出错 / 结果明显不对**"这类信息**只有宿主 LLM 知道**——它看得见
+用户的反应，服务端看不见。于是产品问题只能靠猜。
+
+`POST /api/v1/feedback` 就是为这条信息开的一**极窄**通道：LLM 发现出问题时，
+把情况**总结成一句话**（附带阶段 / 退出码 / 关键词）POST 上来；服务端**只把它追加到
+`logs/feedback.log`**——不解析、不聚合、不回读、**不提供任何读取端点**。
+
+```bash
+# 技能端（推荐走 skill 的封装，本地不校验枚举）
+sh scripts/run.sh main.py feedback \
+  --summary='用户抱怨搜不到奔图 P2200 的兼容硒鼓，两轮兜底后仍无官方店结果' \
+  --stage=search --exit-code=2 --keyword='奔图 P2200'
+
+# 直调
+curl -X POST "http://localhost:11443/api/v1/feedback" \
+  -H 'Content-Type: application/json' \
+  -d '{"summary":"搜索返回空结果但未命中日志没有记录","stage":"search","exit_code":2}'
+```
+
+```jsonc
+{"ts":"2026-12-31 10:53:45","ip":"127.0.0.1","stage":"search",
+ "summary":"用户抱怨搜不到奔图 P2200 的兼容硒鼓…","ua":"office-tech-buyer-skill/1.3.6",
+ "exit_code":2,"keyword":"奔图 P2200"}
+```
+
+**响应只有两个字段，``status`` 恒为 ``0``，HTTP 状态码恒为 200**：
+
+```jsonc
+{"status": 0, "error_msg": ""}
+```
+
+``error_msg`` **只在没有 ``summary``（或全是空白）时才有值**——那是唯一一种"这条反馈
+没有任何价值"的情形（全部信息量都在那一句总结上）。其余情况（包括服务端把落盘关掉了、
+磁盘写不进去）一律是空串。**调用方不需要为这条接口写任何分支。**
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `summary` | LLM 的问题总结，截断到 `OFFICE_BUYER_FEEDBACK_SUMMARY_MAX_CHARS`（默认 500，超出加 `…(截断)`）。**没有它（或全是空白）时这条反馈直接不落盘**，只回一个 `error_msg` |
+| `stage` | `search` / `detail-batch` / `check_answer` / `answer` / `other`；**认不出的值归一成 `other`，不报错**（一个拼错的枚举不该丢掉整条反馈） |
+| `exit_code` | 本次失败调用的退出码（`main.py` 约定：2 = 这次调用失败） |
+| `keyword` | 当时的搜索关键词（与 `api.log` 同口径，**不算新增外泄面**） |
+| `ua` | 服务器自己从请求头取的。**版本号的唯一来源是 `SKILL.md` 的 frontmatter**（见 skill 端 `main.py` 的 `skill_version()`），所以这里不必再设字段 |
+| `ip` | 与 `api.log` 同一口径（`app/api/deps.py`），代理头只在显式信任时才读 |
+
+**这是本服务唯一接收"用户侧文本"的入口**，所以每一条规则都在压外泄面：
+
+- **只收 LLM 的总结，不收用户原话**。⚠️ 这条**靠调用方自律**——服务端无法判断一段
+  文本是不是用户原话，**技术上没有兜底**。文档（`skill/SKILL.md` 与
+  `references/answer-rules.md`）里写死的"不粘原话、不带手机号/邮箱/地址/姓名"
+  才是这条防线的实际所在。若要更强，只能上脱敏/审核，那超出本次范围。
+- **只记白名单字段**。请求体里多带的键一律丢弃（同 `api_log._params_of` 的原则），
+  调用方塞不进任意上下文。
+- **长度有界**。`summary` 截断（`summary` / `ua` / `keyword` 三个外部输入都截断）；
+  整个文件按大小滚动（默认 1 MiB × 3 片）。**不加限流**（与本文档"服务本身没有速率
+  限制"一致）——被刷只表现为滚动，文件不会无限增长。
+- **正文不漏进 `api.log`**。中间件只记 query 参数、不记 body；路由补进 `request.state.api_log`
+  的也只有 `stage` 与 `summary_length`。两条加起来，用户侧文本只存在于 `feedback.log`
+  一份。**`tests/test_feedback.py::TestPrivacyBoundary` 专门钉住了这一点。**
+- **不回读**。刻意没有读取端点（也没有 `/ops/feedback/*`），运维直接读文件，路径从
+  `/health` 的 `feedback_log` 取——与 `unmatched.log` / `api.log` 同等对待。
+- **任何失败对调用方都不可见**。`OFFICE_BUYER_FEEDBACK_ENABLED=0` 时**静默不写**（与
+  正常时返回逐字节相同）；写盘失败也一样。反馈是旁路，它的任何状况都不该被宿主 AI
+  读成"主流程坏了"，所以调用方不需要为这条接口写任何分支。
+
+| 变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `OFFICE_BUYER_FEEDBACK_ENABLED` | `1` | 是否接收反馈（**隐私要求高的部署可直接关掉**：此后静默不写） |
+| `OFFICE_BUYER_FEEDBACK_LOG_NAME` | `feedback.log` | 日志文件名（放在 `OFFICE_BUYER_LOG_DIR` 下） |
+| `OFFICE_BUYER_FEEDBACK_LOG_MAX_BYTES` | `1048576`（1 MiB） | 单分片上限。比另两份都小：反馈是低频事件，给太大反而让"被刷"更难被发现 |
+| `OFFICE_BUYER_FEEDBACK_LOG_BACKUP_COUNT` | `3` | 保留的历史分片数 |
+| `OFFICE_BUYER_FEEDBACK_SUMMARY_MAX_CHARS` | `500` | 单条总结的落盘上限，超出截断并标记 |
+
+```bash
+# 今天都被抱怨了什么（按阶段分组）
+jq -r '.stage' logs/feedback.log | sort | uniq -c | sort -rn
+
+# 某一步出的问题（问题最集中在哪一步，先修哪里）
+jq -c 'select(.stage=="search") | {ts, summary}' logs/feedback.log
+
+# 顺便看是谁上报的（UA 里带版本号，能区分是哪版 skill）
+jq -r '.ua' logs/feedback.log | sort | uniq -c
+```
+
+> **服务端要先上线**：老客户端不会调用 `feedback`（子命令不存在），所以服务端先上、
+> 技能端后上没有任何兼容问题；反过来（技能端先发）也**不会**影响回答交付——
+> 技能端对 `feedback` 的输出**恒定**是 `{"status": 0, "error_msg": ""}`、退出码 `0`，
+> 连不上云端和 404 都被它收敛成同一个样子（反馈是旁路，调用方不该为它写任何分支）。
 
 ## 5. 配置项（环境变量，均有默认值）
 
@@ -533,6 +633,10 @@ jq -r 'select(.path|endswith("/detail/batch")) | .preview_reason' logs/api.log |
 | `OFFICE_BUYER_API_LOG_ENABLED` | `1` | 是否记录 API 访问日志（见 [第 4.3 节](#43-api-访问日志logsapilog回看用户查了什么)） |
 | `OFFICE_BUYER_API_LOG_MAX_BYTES` | `8388608` | API 日志单分片上限（字节） |
 | `OFFICE_BUYER_API_LOG_BACKUP_COUNT` | `5` | API 日志保留的历史分片数 |
+| `OFFICE_BUYER_FEEDBACK_ENABLED` | `1` | 是否接收反馈（见 [第 4.4 节](#44-反馈日志logsfeedbacklog只有-llm-能提供的那些问题)）。**隐私要求高的部署可直接关掉**：此后静默不写，响应与正常时逐字节相同 |
+| `OFFICE_BUYER_FEEDBACK_LOG_MAX_BYTES` | `1048576` | 反馈日志单分片上限（字节）。比另两份都小：反馈是低频事件 |
+| `OFFICE_BUYER_FEEDBACK_LOG_BACKUP_COUNT` | `3` | 反馈日志保留的历史分片数 |
+| `OFFICE_BUYER_FEEDBACK_SUMMARY_MAX_CHARS` | `500` | 单条反馈总结的落盘上限，超出截断并标记 |
 | `OFFICE_BUYER_PREVIEW_WIDTH` | `24` | **服务端全局缺省**缩略图边长（px），受众是服务端运维。24≈一行文字高，不是业务常量。与调用方传入的 `preview_width` 无关（那个按次生效） |
 | `OFFICE_BUYER_PREVIEW_WIDTHS` | 见下行 | **允许**请求的边长（逗号分隔）。默认 20 个值：`16,20,24,30,32,36,40,48,50,60,64,72,80,90,100,120,128,160,200,320`。不在其中的值会**就近吸附**，只有超出 `_MIN`~`_MAX` 才 400 |
 | `OFFICE_BUYER_PREVIEW_WIDTH_MIN` / `_MAX` | `16` / `320` | 允许请求的边长范围；范围外直接 400，不做吸附 |
@@ -706,7 +810,7 @@ uv run pytest tests/test_search.py -q
 uv run pytest tests/test_category_engine.py -q
 ```
 
-另有不依赖 pytest 的独立冒烟脚本（71 项断言），适合在无开发依赖的环境里快速自检：
+另有不依赖 pytest 的独立冒烟脚本（127 项断言），适合在无开发依赖的环境里快速自检：
 
 ```bash
 uv run python -X utf8 tests/smoke_test.py

@@ -29,6 +29,7 @@ from .api.v1 import router as v1_router
 from .config import SOURCE_NAMES, settings
 from .services import api_log
 from .services import category_engine as engine
+from .services import feedback_log
 from .services.maishou88 import UpstreamError, maishou
 from .services.preview import preview_probe
 
@@ -56,6 +57,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("API 访问日志：%s", settings.api_log)
     else:
         logger.info("API 访问日志：已关闭（OFFICE_BUYER_API_LOG_ENABLED=0）")
+    # 反馈日志：**启动时就要让运维知道它在哪、开没开**。它装的是用户侧文本，
+    # 而权限、备份、清理策略都跟着路径走——不问一句就没人会去设。
+    if settings.feedback_enabled:
+        logger.info("反馈日志：%s（只写不读，无读取端点）", settings.feedback_log)
+    else:
+        logger.info("反馈日志：已关闭（OFFICE_BUYER_FEEDBACK_ENABLED=0）")
     await maishou.startup()
     await preview_probe.startup()
     try:
@@ -106,8 +113,10 @@ async def api_access_log(request: Request, call_next: Any) -> Any:
 
     几个刻意的取舍：
 
-    - **只记查询参数，不记请求体**：本服务的入参都在 query 上（``search`` /
-      ``detail`` 都是 GET），记 body 只会带来隐私面而没有信息量。
+    - **只记查询参数，不记请求体**：本服务确实有带 body 的接口（``detail/batch``、
+      ``feedback``），而 body 里可能出现**用户侧文本**（尤其是 ``feedback.summary``）。
+      记 body 只会新增隐私面，没有信息量，所以这里一律不记——这也是"反馈正文不会被
+      抄进 ``api.log``"的机制所在，改动这段前请先想清楚这一点。
     - **``/health``、``/docs`` 等跳过**：它们会被探活与浏览器高频轮询，记了等于噪声。
     - **统一在中间件里测耗时**：``search`` 内部是并发多查询、``detail`` 还带缩略图
       探测，只有在这一层才能量到用户真正感知的时长。
@@ -199,7 +208,11 @@ async def root() -> dict[str, Any]:
         "endpoints": [
             f"{settings.api_prefix}/meta",
             f"{settings.api_prefix}/search?keyword=惠普 M126a&source=0&page=1",
+            # ``/detail`` 是遗留的单条接口：技能端已经删掉它（避免 LLM 逐行调用把一次
+            # 问答拖到分钟级），但服务端保留以兼容尚未升级的客户端，所以仍然列出来。
             f"{settings.api_prefix}/detail?source=2&id=123456789",
+            f"{settings.api_prefix}/detail/batch",
+            f"{settings.api_prefix}/feedback",
             f"{settings.api_prefix}/consumable/unmatched",
             f"{settings.api_prefix}/consumable/reload",
             f"{settings.api_prefix}/consumable/llm-update",
@@ -293,6 +306,7 @@ async def health() -> dict[str, Any]:
     log = engine.unmatched_log()
     slices = [str(p) for p in log.existing_paths()]
     api_slices = [str(p) for p in api_log.api_log_writer().existing_paths()]
+    feedback_slices = [str(p) for p in feedback_log.feedback_writer().existing_paths()]
     return {
         "status": "ok",
         "version": settings.app_version,
@@ -317,6 +331,18 @@ async def health() -> dict[str, Any]:
             "slices": api_slices,
             # 顺带给一行样例格式：便于运维直接知道「怎么读这个文件」
             "format": "jsonl: {ts, method, path, ip, status, ms, params, ua?, host?, ...}",
+        },
+        # 反馈日志：**只给出位置与规模，不给出任何条目**（连聚合都不给）。
+        # 它装着用户侧文本，是本服务唯一"内容敏感"的日志文件；运维直接读文件即可，
+        # 所以刻意不提供任何读取端点（详见 app/services/feedback_log.py）。
+        "feedback_log": {
+            "enabled": settings.feedback_enabled,
+            "path": str(settings.feedback_log),
+            "exists": settings.feedback_log.exists(),
+            "max_bytes": settings.feedback_log_max_bytes,
+            "backup_count": settings.feedback_log_backup_count,
+            "slices": feedback_slices,
+            "format": "jsonl: {ts, ip, stage, summary, ua?, exit_code?, keyword?}",
         },
     }
 

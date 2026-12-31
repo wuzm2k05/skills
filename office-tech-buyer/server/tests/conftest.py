@@ -341,25 +341,33 @@ def clean_unmatched_log(tmp_path_factory) -> None:
 
 @pytest.fixture(autouse=True)
 def isolate_api_log(tmp_path: Path) -> None:
-    """把 API 访问日志指到临时目录，**不碰真实 logs/api.log**。
+    """把 API 访问日志与反馈日志都指到临时目录，**不碰真实 logs/**。
 
-    中间件与写入器都从模块级 ``settings`` 取值，所以两处都要替换（与
-    ``test_api_log.patch_settings`` 同一手法）。``Settings`` 是 frozen dataclass，
+    中间件与两个写入器都从各自的模块级 ``settings`` 取值，所以每一处都要替换
+    （与 ``test_api_log.patch_settings`` 同一手法）。``Settings`` 是 frozen dataclass，
     只能整对象替换，不能在原位改字段。
+
+    反馈日志必须一起隔离：它记的是测试里造的假"用户问题总结"，若落到真实
+    ``logs/feedback.log`` 会与线上运维数据混在一起，而这正是我们最不希望被搅浑的文件。
     """
     from app import main as app_main
     from app.services import api_log as api_log_module
+    from app.services import feedback_log as feedback_log_module
 
-    original_main = app_main.settings
-    original_api_log = api_log_module.settings
+    modules = (app_main, api_log_module, feedback_log_module)
+    originals = [module.settings for module in modules]
     patched = replace(settings, log_dir=tmp_path)
-    app_main.settings = patched
-    api_log_module.settings = patched
+    for module in modules:
+        module.settings = patched  # type: ignore[misc]
     api_log_module.reset_api_log()
-    yield
-    app_main.settings = original_main
-    api_log_module.settings = original_api_log
-    api_log_module.reset_api_log()
+    feedback_log_module.reset_feedback_log()
+    try:
+        yield
+    finally:
+        for module, original in zip(modules, originals):
+            module.settings = original  # type: ignore[misc]
+        api_log_module.reset_api_log()
+        feedback_log_module.reset_feedback_log()
 
 
 @pytest_asyncio.fixture

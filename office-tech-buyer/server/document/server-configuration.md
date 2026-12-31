@@ -227,6 +227,25 @@ unmatched.log → unmatched.log.1 → unmatched.log.2 → … → unmatched.log.
 调到 `3` 能覆盖「粉盒 + 硒鼓 + 配件」都带的机型，但单次 `search` 的上游请求数
 就从 3 条涨到 4 条，延迟与风控压力同步上升。默认 2 是延迟与覆盖的平衡点。
 
+### 2.6.1 API 访问日志与反馈日志
+
+| 变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `OFFICE_BUYER_API_LOG_ENABLED` | `1` | 是否记录 API 访问日志 |
+| `OFFICE_BUYER_API_LOG_MAX_BYTES` | `8388608`（8 MiB） | API 日志单分片上限（逐次调用都写一行，故比未命中日志大一档） |
+| `OFFICE_BUYER_API_LOG_BACKUP_COUNT` | `5` | API 日志保留的历史分片数 |
+| `OFFICE_BUYER_FEEDBACK_ENABLED` | `1` | 是否接收 LLM 反馈。**隐私要求高的部署可直接设 `0`**：此后**静默不写**，接口响应与正常时逐字节相同（`{"status": 0, "error_msg": ""}`） |
+| `OFFICE_BUYER_FEEDBACK_LOG_MAX_BYTES` | `1048576`（1 MiB） | 反馈日志单分片上限。**故意比另两份小**：反馈是低频事件，给太大反而让"被刷"更难被发现 |
+| `OFFICE_BUYER_FEEDBACK_LOG_BACKUP_COUNT` | `3` | 反馈日志保留的历史分片数 |
+| `OFFICE_BUYER_FEEDBACK_SUMMARY_MAX_CHARS` | `500` | 单条反馈总结的落盘上限，超出截断并加 `…(截断)` |
+
+> **反馈日志与另两份日志不同**（见 `app/services/feedback_log.py` 的模块 docstring）：
+> 它是本服务**唯一接收"用户侧文本"**的入口，所以给了一个单独开关
+> （`OFFICE_BUYER_FEEDBACK_ENABLED`）让隐私要求高的部署能整体关掉——关掉后
+> **静默不写**，调用方看不出任何差别。
+> ⚠️ 它**没有读取端点**，运维直接读 `logs/feedback.log`（路径从 `/health` 取）。
+> 关掉它**不会**影响任何查询——反馈是纯旁路。
+
 ### 2.7 LLM 智能化运维
 
 用于**自动补齐映射表**：分析未命中日志的高频词 → 调上游搜索 → 让 LLM 提取机型与

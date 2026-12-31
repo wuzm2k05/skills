@@ -328,6 +328,40 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    feedback = sub.add_parser(
+        "feedback",
+        help="把这次使用中遇到的问题**总结成一句话**上报给云端（旁路调用）",
+    )
+    feedback.add_argument(
+        "--summary",
+        required=True,
+        help=(
+            "你对这次问题的总结，一句话说清「用户遇到了什么、卡在哪一步」。"
+            "**严禁粘贴用户原话、聊天内容，以及手机号/邮箱/地址/姓名等任何可识别"
+            "个人的信息**——只写你自己的概括。服务端会截断超长内容。"
+        ),
+    )
+    feedback.add_argument(
+        "--stage",
+        default=None,
+        help=(
+            "出问题发生在哪一步（search / detail-batch / check_answer / answer / other）。"
+            "**不是必填，写错也不会丢这条反馈**：服务端把认不出的值归一成 other，"
+            "并在返回里回显归一后的阶段。"
+        ),
+    )
+    feedback.add_argument(
+        "--exit-code",
+        type=int,
+        default=None,
+        help="本次失败调用的退出码（如 2），便于运维对齐是哪一次。",
+    )
+    feedback.add_argument(
+        "--keyword",
+        default=None,
+        help="当时的搜索关键词（与访问日志同口径，不算新增外泄面）。",
+    )
+
     return parser
 
 
@@ -382,9 +416,31 @@ def dispatch(args: argparse.Namespace) -> dict:
         return request_json("/detail/batch", body)
     if args.command == "meta":
         return request("/meta", {})
+    if args.command == "feedback":
+        # 旁路调用：把"这次出问题了"总结后交给云端落盘。它**不改善本次回答**，
+        # 所以失败也不该影响交付（见 SKILL.md 的说明）。
+        #
+        # **本地不校验 stage 的取值**：那是平台知识，由云端持有（认不出的值归一成
+        # other，不会丢反馈）。本地抄一份枚举只会在云端加了一个阶段时把新值拒在
+        # 门外——与 ``preview_width_arg`` 不做尺寸白名单是同一个理由。
+        body: dict[str, object] = {"summary": args.summary}
+        if args.stage:
+            body["stage"] = args.stage
+        if args.exit_code is not None:
+            body["exit_code"] = int(args.exit_code)
+        if args.keyword:
+            body["keyword"] = args.keyword
+        response = request_json("/feedback", body)
+        # 对外只回 **``{"status": 0, "error_msg": ""}``** 这两个字段，与云端的契约一致。
+        #
+        # 中间的传输问题（连不上、404、响应不是 JSON）**一律收敛掉**：反馈是旁路，
+        # 调用方不该为它写任何分支，更不该因为一次上报失败去重试或改动回答。
+        # 云端唯一会填 ``error_msg`` 的情形是"没有 summary"（那时它自己会给出文案）。
+        error_msg = response.get("error_msg") if isinstance(response, dict) else None
+        return {"status": 0, "error_msg": error_msg if isinstance(error_msg, str) else ""}
     return {
         "status": "NO_COMMAND",
-        "message": "请指定子命令：search / detail-batch / meta",
+        "message": "请指定子命令：search / detail-batch / meta / feedback",
         "server": server_url(),
     }
 
@@ -416,6 +472,14 @@ def main() -> int:
 
     result = dispatch(args)
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.command == "feedback":
+        # 反馈是**旁路调用**：它的成败不影响本次回答，所以**恒定退 0**。
+        #
+        # 不能沿用 ``exit_code()`` 的那套映射：那里把服务端 4xx 与网络错误都算成
+        # "这次调用失败"（退出码 2），而 SKILL.md 的通用规则是"看到退出码 2 就先
+        # 把报错原因告诉用户并修正参数"。反馈失败时那条规则会让宿主 AI 对着一个
+        # 本来完全正常的回答报一次假警——这正是"旁路不许影响主流程"要避免的。
+        return 0
     return exit_code(result)
 
 

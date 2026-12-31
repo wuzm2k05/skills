@@ -10,6 +10,7 @@
 5. 未授权渠道（buy_url 为空）时的 warnings 提示
 6. 上游 5xx 重试耗尽后的 UPSTREAM_ERROR 降级
 7. 缩略图探测的四种结果：通过 / 静默回原图 / 重定向不跟随 / 非图片
+8. 反馈接口：总结只落 ``feedback.log``，且**不漏进** ``api.log``
 """
 
 from __future__ import annotations
@@ -30,10 +31,12 @@ SERVER_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SERVER_DIR))
 
 from app import main as app_main  # noqa: E402
+from app.api.v1 import feedback as feedback_route  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services import api_log  # noqa: E402
 from app.services import category_engine as engine  # noqa: E402
+from app.services import feedback_log  # noqa: E402
 from app.services.maishou88 import maishou  # noqa: E402
 from app.services.preview import preview_probe  # noqa: E402
 
@@ -239,7 +242,10 @@ async def run() -> int:
     app_main.settings = patched
     api_log.settings = patched
     engine.settings = patched
+    feedback_log.settings = patched
+    feedback_route.settings = patched
     api_log.reset_api_log()
+    feedback_log.reset_feedback_log()
     log_path = patched.unmatched_log
 
     await install_mock()
@@ -729,13 +735,89 @@ async def run() -> int:
         covered2 = {c["source"] for c in body2["channels_covered"]}
         check("source=2 只覆盖京东（扇出不得越权）", covered2 == {2}, str(sorted(covered2)))
 
+        print("\n[15] 反馈接口：LLM 的总结只落 feedback.log，且不漏进 api.log")
+        r = await api.post(
+            "/api/v1/feedback",
+            json={
+                "summary": "用户抱怨搜不到奔图 P2200 的兼容硒鼓",
+                "stage": "search",
+                "exit_code": 2,
+                "keyword": "奔图 P2200",
+            },
+            headers={"user-agent": "office-tech-buyer-skill/1.3.6"},
+        )
+        body = r.json()
+        check("POST /feedback 返回 200", r.status_code == 200, str(r.status_code))
+        check("响应只有 status 与 error_msg", set(body) == {"status", "error_msg"}, str(sorted(body)))
+        check("status 恒为 0", body.get("status") == 0, str(body.get("status")))
+        check("成功时 error_msg 为空", body.get("error_msg") == "", repr(body.get("error_msg")))
+
+        entries = feedback_log.read_entries()
+        check("落盘一行", len(entries) == 1, str(len(entries)))
+        entry = entries[-1]
+        check("摘要按原文记录", entry["summary"].startswith("用户抱怨搜不到"), entry["summary"])
+        check("上下文齐全", entry.get("exit_code") == 2 and entry.get("keyword") == "奔图 P2200")
+        check("UA 带版本号", entry.get("ua") == "office-tech-buyer-skill/1.3.6", str(entry.get("ua")))
+
+        # 未知 stage 归一为 other，而不是丢掉整条反馈（归一结果只在日志里，不回显）
+        r = await api.post("/api/v1/feedback", json={"summary": "阶段写错了", "stage": "nonsense"})
+        check("未知 stage 归一为 other 且不报错",
+              r.status_code == 200 and r.json()["error_msg"] == "", str(r.json()))
+
+        # 没有 summary 是**唯一**会有 error_msg 的情形，而它仍然是一个 200
+        r = await api.post("/api/v1/feedback", json={})
+        check("缺 summary 仍是 200 且带 error_msg",
+              r.status_code == 200 and r.json()["status"] == 0 and r.json()["error_msg"],
+              str(r.json()))
+        r = await api.post("/api/v1/feedback", json={"summary": "   "})
+        check("全空白 summary 等同没有", r.status_code == 200 and r.json()["error_msg"], str(r.json()))
+
+        # 超长只截断，不拒绝（也就不会出现 422 错误页）
+        r = await api.post("/api/v1/feedback", json={"summary": "长" * 9000})
+        check("超长 summary 仍是 200（截断存下）", r.status_code == 200, str(r.status_code))
+
+        # 隐私回归：api.log 里那几条 POST /feedback 不得含正文。
+        # 断言**字段名集合**而不是子串——子串断言太脆弱（正文里出现 "ip"/"stage"
+        # 这类词就会误报），而字段集合恰好是"有没有多记东西"的直接证据。
+        # 本节一共发了 5 次：正常 / 未知 stage / 缺 summary / 全空白 / 超长。
+        # 后两次**没写盘**（没有 summary 就没有信息量），所以也没有 stage/summary_length
+        # ——这正是我们要的形状：没落盘就不留补充字段。
+        api_entries = [
+            json.loads(line) for line in api_log.api_log_writer().read_lines() if line.strip()
+        ]
+        hit = [e for e in api_entries if e.get("path") == "/api/v1/feedback"]
+        check("api.log 记下了这些 feedback 调用", len(hit) == 5, str(len(hit)))
+        allowed = {"ts", "method", "path", "ip", "status", "ms", "ua", "host",
+                   "stage", "summary_length"}
+        check("api.log 的 feedback 行只有白名单字段（正文没被记走）",
+              all(set(e) <= allowed for e in hit), str([sorted(e) for e in hit]))
+        check("api.log 不含反馈正文",
+              all("兼容硒鼓" not in json.dumps(e, ensure_ascii=False) for e in hit))
+        check("落盘成功的那三条只补 stage 与 summary_length",
+              sum(1 for e in hit if {"stage", "summary_length"} & set(e)) == 3,
+              str([sorted(e) for e in hit]))
+
+        # 刻意**没有**读取端点
+        check("GET /feedback 不存在（405）", (await api.get("/api/v1/feedback")).status_code == 405)
+        check("无 /ops/feedback 端点", (await api.get("/api/v1/ops/feedback")).status_code == 404)
+
+        r = await api.get("/health")
+        check("health 报告 feedback_log 路径", r.json()["feedback_log"]["path"] == str(patched.feedback_log),
+              r.json()["feedback_log"]["path"])
+        r = await api.get("/api/v1/meta")
+        check("meta 不暴露反馈（它只回能力）",
+              "feedback" not in json.dumps(r.json(), ensure_ascii=False))
+
     await maishou.shutdown()
 
     # 还原（把临时日志目录里的产物顺手清掉，不留垃圾）
     app_main.settings = original_settings
     api_log.settings = original_settings
     engine.settings = original_settings
+    feedback_log.settings = original_settings
+    feedback_route.settings = original_settings
     api_log.reset_api_log()
+    feedback_log.reset_feedback_log()
     shutil.rmtree(log_dir, ignore_errors=True)
 
     print("\n" + "=" * 62)

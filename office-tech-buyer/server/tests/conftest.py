@@ -29,7 +29,18 @@ from app.services.maishou88 import maishou  # noqa: E402
 from app.services.preview import max_bytes_for  # noqa: E402
 from app.services.preview import preview_probe  # noqa: E402
 
-PLATFORMS = {1: "淘宝/天猫", 2: "京东", 3: "拼多多"}
+PLATFORMS = {
+    1: "淘宝/天猫",
+    2: "京东",
+    3: "拼多多",
+    4: "苏宁",
+    5: "唯品会",
+    7: "抖音",
+    8: "快手",
+}
+
+#: 扇出后服务端会并发查这几家。测试要与之对齐，否则测不出"覆盖变全"。
+FANOUT_CHANNELS = (1, 2, 3, 4, 5, 7, 8)
 
 
 # --------------------------------------------------------------------------- #
@@ -176,38 +187,58 @@ def search_payload(keyword: str, source: int, page: int) -> dict:
 
     刻意让**同一个关键词**返回原装与兼容混合的行（真实上游就是这样），
     这样测试可以验证「供应类型由每行的 attributes 判定，而不是由查询词判定」。
+
+    **每条渠道返回三行，行内容按 ``idx``（1/2/3）决定、与渠道无关**，标题末尾附
+    ``c{渠道}`` 以便区分渠道：
+
+    - ``idx`` 决定标题形态（原装 / 适用-兼容 / 再生原装）与价格 —— 这样
+      ``by_price[1049.0]``、``by_count[5]`` 这类按内容查找的断言在扇出后仍成立；
+    - 末尾的 ``c{渠道}`` 让各渠道的行**互不相同** —— 否则 7 家返回同样的标题，
+      ``_dedupe`` 会把它们全吃掉，测出来的覆盖范围是错的；
+    - ``shopName`` 也带上渠道号，同一原因。
+
+    ``source`` 决定返回哪些渠道（这是扇出可测的前提）：
+
+    - ``source=0``：上游真实默认池 **1/2/3**（扇出后服务端会自己并发查 7 家，
+      所以 ``source=0`` 只回三家正是要模拟的现实）；
+    - 显式渠道：只回它自己（上游对显式渠道就是这么筛的）。
     """
+    channels = [2, 1, 3] if source == 0 else [source]
+
     rows = []
-    for idx, source_type in enumerate((2, 1, 3), start=1):
-        if "复印纸" in keyword:
-            spec = {1: "5包箱装 2500张", 2: "1包 500张 单包", 3: "20包 整箱批发"}[idx]
-            title = f"{keyword} {spec}"
-        elif "88A" in keyword:
-            # 同一批结果里混着原装与兼容：idx=1 是带原厂前缀的原装款，
-            # idx=2/3 是标题里写「适用」「原装」的第三方款。
-            title = {
-                1: "惠普(HP) CC388A 88A 原装碳粉盒 硒鼓",
-                2: "适用惠普 88A 碳粉盒 兼容 M126a M1136 国产",
-                3: "惠普 88A 碳粉盒 原装 再生 得力388AXT",
-            }[idx]
-        else:
-            title = f"{keyword} 商用办公款 {PLATFORMS.get(source_type, '')}"
-        rows.append(
-            {
-                "goodsId": f"{source_type}{page}{idx}0001",
-                "sourceType": source_type,
-                "title": title,
-                "shopName": "京东自营官方旗舰店" if source_type == 2 else "品牌专营店",
-                "originalPrice": 1299 - idx * 10,
-                "actualPrice": 92.5 if "复印纸" in keyword else 1099 - idx * 50,
-                "couponPrice": None,
-                "commission": 12.5,
-                "monthSales": 3000 + idx,
-                # 必须在 host 白名单里（见 CDN_HOST 的说明）：用 example.com 会让
-                # 缩略图探测恒定 no_rule，新逻辑等于没测。
-                "picUrl": f"https://{CDN_HOST}/bao/uploaded/i{idx}/sample.jpg",
-            }
-        )
+    for channel in channels:
+        for idx in (1, 2, 3):
+            if "复印纸" in keyword:
+                spec = {1: "5包箱装 2500张", 2: "1包 500张 单包", 3: "20包 整箱批发"}[idx]
+                title = f"{keyword} {spec} c{channel}"
+            elif "88A" in keyword:
+                # 同一批结果里混着原装与兼容：idx=1 是带原厂前缀的原装款，
+                # idx=2/3 是标题里写「适用」「原装」的第三方款。
+                title = {
+                    1: "惠普(HP) CC388A 88A 原装碳粉盒 硒鼓",
+                    2: "适用惠普 88A 碳粉盒 兼容 M126a M1136 国产",
+                    3: "惠普 88A 碳粉盒 原装 再生 得力388AXT",
+                }[idx] + f" c{channel}"
+            else:
+                title = f"{keyword} 商用办公款 {PLATFORMS.get(channel, '')} c{channel}i{idx}"
+            rows.append(
+                {
+                    "goodsId": f"{channel}{page}{idx}0001",
+                    "sourceType": channel,
+                    "title": title,
+                    "shopName": (
+                        "京东自营官方旗舰店" if channel == 2 else f"品牌专营店{channel}"
+                    ),
+                    "originalPrice": 1299 - idx * 10,
+                    "actualPrice": 92.5 if "复印纸" in keyword else 1099 - idx * 50,
+                    "couponPrice": None,
+                    "commission": 12.5,
+                    "monthSales": 3000 + idx,
+                    # 必须在 host 白名单里（见 CDN_HOST 的说明）：用 example.com 会让
+                    # 缩略图探测恒定 no_rule，新逻辑等于没测。
+                    "picUrl": f"https://{CDN_HOST}/bao/uploaded/i{idx}/sample.jpg",
+                }
+            )
     return {"code": 200, "message": "ok", "data": rows}
 
 

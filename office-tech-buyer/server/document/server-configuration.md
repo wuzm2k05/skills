@@ -197,6 +197,13 @@ unmatched.log → unmatched.log.1 → unmatched.log.2 → … → unmatched.log.
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `OFFICE_BUYER_MAX_RELATED_QUERIES` | `2` | 每次搜索**最多**附加的关联查询数（如「原装耗材」「兼容耗材」各一条） |
+| `OFFICE_BUYER_MAX_PAGE` | `5` | `/search` 页码上限（下限钳 1）；随 `/meta` 下发 |
+| `OFFICE_BUYER_FANOUT_CHANNELS` | `1,2,3,4,5,7,8` | `source=0` 扇出覆盖的渠道（设 `1,2,3` 即关掉扇出） |
+| `OFFICE_BUYER_FANOUT_CONCURRENCY` | `7` | 扇出并发（默认 = 渠道数，不做队列） |
+| `OFFICE_BUYER_FANOUT_ITEM_LIMIT` | `20` | 扇出每渠道条数上限 |
+| `OFFICE_BUYER_FANOUT_UPSTREAM_TIMEOUT` | `8.0` | 扇出单次上游请求上限 |
+| `OFFICE_BUYER_FANOUT_UPSTREAM_RETRIES` | `1` | 扇出每渠道尝试次数（失败已降级为"未覆盖"） |
+| `OFFICE_BUYER_SEARCH_BUDGET` | `30.0` | 一次 search 的墙钟总预算；到点放弃慢渠道并标记 |
 | `OFFICE_BUYER_MAX_ITEMS_PER_QUERY` | `40` | 每条查询保留的商品上限 |
 | `OFFICE_BUYER_DEFAULT_PACKS_PER_BOX` | `5` | 纸品折算：标题没写整箱包数时的默认假设值 |
 | `OFFICE_BUYER_DEFAULT_SHEETS_PER_PACK` | `500` | 纸品折算：标题没写单包张数时的默认假设值 |
@@ -579,7 +586,7 @@ server {
 | 项目 | 配置 |
 | :--- | :--- |
 | 服务端 | `OFFICE_BUYER_TRUST_FORWARDED_FOR=1`，且 uvicorn 带 `--proxy-headers --forwarded-allow-ips='*'` |
-| 超时 | `proxy_read_timeout` 至少 90s：`search` 要发多条上游请求，最坏情况几十秒 |
+| 超时 | `proxy_read_timeout` 至少 90s。**真正的上限是客户端的 60s**：扇出的服务端最坏约 30s（`OFFICE_BUYER_SEARCH_BUDGET` 封顶），余量留给 TLS 与网络抖动 |
 | 限流 | 建议在 Nginx 层加 `limit_req`，因为服务本身**没有速率限制** |
 | 日志 | 未命中日志里记的 IP 来自 `X-Forwarded-For` 的第一段，确保中间没有别的代理覆盖它 |
 
@@ -687,7 +694,7 @@ uv run python ../skill/scripts/main.py search --keyword="惠普 M126a"
 | 日志里客户端 IP 明显是伪造的 | 服务直接暴露公网却开着 `TRUST_FORWARDED_FOR=1` | 设为 `0`，或前面挂 Nginx 且只放行内网来源 |
 | 上游返回 502 `UPSTREAM_ERROR` | 上游超时/限流/结构变化 | 响应只给 `message`；上游状态码与响应片段已写进服务端日志，`./scripts/status.sh --logs 50` 看得到。调大 `UPSTREAM_TIMEOUT`/`RETRIES`，或降低 `WORKERS` 减小上游压力 |
 | 客户端报超时，但服务端日志正常 | 客户端 60s 超时 < 服务端最坏耗时 | 调小 `UPSTREAM_TIMEOUT` / `UPSTREAM_RETRIES`，或调小 `MAX_RELATED_QUERIES` 减少单次请求的上游次数 |
-| 某个渠道总是没数据 | 上游 `sourceType=0` 实测只覆盖淘宝天猫/京东/拼多多 | 这是上游行为，不是配置问题。苏宁/唯品会/抖音/快手要显式传 `source=4/5/7/8`；覆盖范围请读响应的 `channels_covered` |
+| 某个渠道总是没数据 | 上游 `sourceType=0` 只覆盖淘宝天猫/京东/拼多多 | **服务端已用扇出补齐**：`source=0` 会并发查全部渠道。若某渠道仍缺席，先看响应的 `queries[].channels_attempted`（`NO_RESULTS`=答了没货 / `UPSTREAM_ERROR`·`TIMEOUT`=未覆盖）；想缩减扇出渠道用 `OFFICE_BUYER_FANOUT_CHANNELS` |
 | Docker 里 LLM 补录的映射表重启就没了 | `app/data` 没挂载 | 加 `-v $(pwd)/app/data:/app/app/data` |
 | `/docs` 页面能开但链接全 404 | Nginx 剥了前缀而 uvicorn 不知道 | 给 uvicorn 加 `--root-path /api/office-buyer` |
 | `403` / `404` 出现在 `/api/office-buyer/...` | Nginx `proxy_pass` 少了末尾的 `/`（前缀没被剥掉） | `proxy_pass http://127.0.0.1:11443/;` 注意结尾的斜杠 |

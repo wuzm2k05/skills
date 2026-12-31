@@ -1,8 +1,4 @@
 #!/usr/bin/env python3
-# /// script
-# requires-python = ">=3.11"
-# dependencies = []
-# ///
 """办公设备易采买 —— 交付前答案自检。
 
 宿主 AI 渲染完比价回答后，把回答原文喂给本脚本；只要「购买链接跑到表格外面」就以
@@ -32,9 +28,9 @@
 
 用法::
 
-    uv run scripts/check_answer.py --file answer.md     # 从文件读（推荐）
-    cat answer.md | uv run scripts/check_answer.py      # 从 stdin 读
-    uv run scripts/check_answer.py --text '回答原文'     # 直接传入
+    sh scripts/run.sh check_answer.py --file answer.md       # 从文件读（推荐）
+    cat answer.md | sh scripts/run.sh check_answer.py        # 从 stdin 读
+    sh scripts/run.sh check_answer.py --text '回答原文'       # 直接传入
 
 输出 JSON（与 ``main.py`` 保持一致的形态）：``status`` 为 ``PASS`` / ``FAIL``，
 ``violations`` 逐条给出规则名、行号与原文片段，``instruction`` 是给宿主 AI 的重写指令。

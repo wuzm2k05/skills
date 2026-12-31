@@ -6,7 +6,7 @@
 
 ## 0. 处理流程（先做什么）
 
-1. 调用 `uv run scripts/main.py search --source=0 --keyword='{关键词}'` 搜主设备。
+1. 调用 `sh scripts/run.sh main.py search --source=0 --keyword='{关键词}'` 搜主设备。
 2. **先读返回 JSON 顶层的 `matched` 字段**：
    - `matched: true` → 云端已命中映射表，`queries` 中已包含主设备 + 耗材/配件结果，直接渲染。
    - `matched: false` → 按第 1 节走**两轮兜底**：第一轮用型号读出品牌与产品名，
@@ -58,7 +58,7 @@
 是为了读出「这台机器是什么」**：
 
 ```shell
-uv run scripts/main.py search --source=0 --keyword='MRH152'
+sh scripts/run.sh main.py search --source=0 --keyword='MRH152'
 ```
 
 从返回的 `items[].title` 里提取两样东西：
@@ -87,10 +87,10 @@ uv run scripts/main.py search --source=0 --keyword='MRH152'
 
 ```shell
 # ✅ 对：品牌 + 产品名 + 耗材词 —— 官方店回来了
-uv run scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
+sh scripts/run.sh main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
 
 # ❌ 错：把型号加回去 —— 官方店归零（见本节开头的对比表）
-uv run scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤芯 MRH152'
+sh scripts/run.sh main.py search --source=0 --keyword='小米 台式净饮机 滤芯 MRH152'
 ```
 
 类别词按「这台机器消耗什么」选，**一次只加一个**：
@@ -136,7 +136,7 @@ uv run scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤�
 只有当某一边确实为空时才各补一轮（不加后缀，见下）：
 
 ```shell
-uv run scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
+sh scripts/run.sh main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
 ```
 
 > **不要再加「原装」「适用」后缀，也不要再加回型号代码**。上游对这几个词都不做筛选：
@@ -246,10 +246,10 @@ uv run scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤�
 
 ```shell
 # 多数情况：不传 → 服务端缺省 24（约一行文字高）
-uv run scripts/main.py detail-batch --items='[{"source":1,"id":"…","pic_url":"…"}]'
+sh scripts/run.sh main.py detail-batch --items='[{"source":1,"id":"…","pic_url":"…"}]'
 
 # 备注普遍两行：整批统一 48
-uv run scripts/main.py detail-batch --preview-width=48 \
+sh scripts/run.sh main.py detail-batch --preview-width=48 \
   --items='[{"source":1,"id":"…","pic_url":"…"},{"source":2,"id":"…","pic_url":"…"}]'
 ```
 
@@ -359,13 +359,13 @@ uv run scripts/main.py detail-batch --preview-width=48 \
 
 ```shell
 # 回答已落盘时（推荐）
-uv run scripts/check_answer.py --file /tmp/answer.md
+sh scripts/run.sh check_answer.py --file /tmp/answer.md
 
 # 直接从标准输入
-cat /tmp/answer.md | uv run scripts/check_answer.py
+cat /tmp/answer.md | sh scripts/run.sh check_answer.py
 
 # 临时内联（注意引号转义）
-uv run scripts/check_answer.py --text '……回答原文……'
+sh scripts/run.sh check_answer.py --text '……回答原文……'
 ```
 
 脚本输出的 JSON 里 `violations` 逐条给出违规行号与原因，`instruction` 是可直接照做的
@@ -418,14 +418,21 @@ uv run scripts/check_answer.py --text '……回答原文……'
 
 - 响应"哪里买最便宜""全网比价"时，必须列出**实际查询过的渠道**。
 - **覆盖范围一律读响应顶层的 `channels_covered`**，不要从 `--source=0` 推断。
-  它列出本次真正拿到数据的渠道（`source` / `platform` / `count`）。实测
-  `source=0`（"全部"）只覆盖淘宝/天猫、京东、拼多多三家，苏宁、唯品会、抖音、
-  快手一条都没有；单独指定 `source=4/5/7/8` 才各自有货。所以 `--source=0`
-  **不等于**"已覆盖全部平台"，严禁据此写"全网覆盖"。
+  它列出本次真正拿到数据的渠道（`source` / `platform` / `count`）。
+  `--source=0` 由**云端并发查询全部渠道再合并**，正常情况下覆盖 7 家；但**仍然**
+  不能据此写"全网覆盖"——真实覆盖范围只认 `channels_covered`。
+  - 主查询那条带 `queries[].channels_attempted`，给出**每个渠道的确切结局**：
+    `OK`（有数据）、`NO_RESULTS`（答了但没货，例如苏宁/唯品会只有第 1 页）、
+    `UPSTREAM_ERROR` / `TIMEOUT`（**本次未覆盖**）。
+  - `uncovered_channels` 非空时，回答里必须写明"未覆盖 X 渠道"，
+    且**不能**把"未覆盖"说成"该平台没有这个商品"——两者含义完全不同。
 - 每条 `queries[]` 都有 `status` 字段，逐条说明：
   - `OK` → 有结果，正常渲染。
   - `NO_RESULTS` → "X 平台未检索到相关现货/记录"。
   - `UPSTREAM_ERROR` → "X 平台接口调用异常（原因），本次未覆盖"。
+  - `TIMEOUT` → "【X 平台】本次未在时间预算内返回，未覆盖"。
+    （`TIMEOUT` 只出现在主查询的 `channels_attempted` 里——它是服务端按整体
+    预算判定的，单个渠道自己看不到截止时间。）
 - **拿不到购买链接的渠道**：`detail-batch` 返回的该行 `warnings` 中若提示"接口可能未授权绑定"，
   必须如实说明"【X 平台】未能提取直达购买链接"并带上渠道名，同时说明可能原因是
   接口未授权、商品已下架或不支持转链（**不要一律归因为"未授权"**），
@@ -470,6 +477,8 @@ uv run scripts/check_answer.py --text '……回答原文……'
 - [ ] 两轮后仍无官方/自营行时，如实写"未检索到官方渠道在售"，**未编造机制性解释**
       （如"官方店不参与 CPS 推广"）——这类因果推断必须有数据支撑
 - [ ] 覆盖范围来自 `channels_covered`，未把 `--source=0` 说成"全部平台"
+- [ ] `uncovered_channels` 非空时，回答里已写明"未覆盖 X 渠道"，
+      且未把"未覆盖"说成"该平台没有这个商品"
 - [ ] 每行数据的平台/店铺/价格/规格/链接来自同一条原始记录
 - [ ] 原装与第三方兼容已按 `attributes.supply_type` 分区展示，未混价比较，未拿 `queries[].kind` 当供应类型
 - [ ] 鼓粉分离机型的粉盒与硒鼓已分行列出
@@ -482,4 +491,4 @@ uv run scripts/check_answer.py --text '……回答原文……'
 - [ ] 【购买链接】在第 2 列（紧跟【预览】），没有被放到最后一列；最长的备注列在最后
 - [ ] 要放图的每一行，用的是该行 `detail-batch` 返回的 `data.preview.url`（未自行拼接或修改参数）
 - [ ] `data.preview` 为 `null` 的行已降级为纯文字（没塞原图、没用行内 HTML）；若整列都无图已删掉【预览】列
-- [ ] 已跑 `uv run scripts/check_answer.py --file <回答文件>`，退出码为 0
+- [ ] 已跑 `sh scripts/run.sh check_answer.py --file <回答文件>`，退出码为 0

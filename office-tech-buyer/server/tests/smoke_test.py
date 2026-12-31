@@ -81,41 +81,43 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 def _search_payload(keyword: str, source: int, page: int) -> dict:
     """按关键词造稳定的假商品数据。
 
-    与 tests/conftest.py 的 ``search_payload`` 保持同构：同一关键词下原装与兼容
-    行混在一起，用于验证「供应类型由每行的 attributes 判定，不由查询词判定」。
+    与 tests/conftest.py 的 ``search_payload`` **同构**（两处必须一致，否则 smoke_test
+    与服务端用例测的不是同一个上游）：每渠道三行、行内容按 idx 决定、标题带渠道号，
+    且 ``source=0`` 只回上游真实默认池 1/2/3（扇出由服务端补齐其余渠道）。
     """
-    rows = []
+    channels = [2, 1, 3] if source == 0 else [source]
     platform_titles = {
-        1: "淘宝/天猫",
-        2: "京东",
-        3: "拼多多",
+        1: "淘宝/天猫", 2: "京东", 3: "拼多多",
+        4: "苏宁", 5: "唯品会", 7: "抖音", 8: "快手",
     }
-    for idx, source_type in enumerate((2, 1, 3), start=1):
-        if "复印纸" in keyword:
-            spec = {1: "5包箱装 2500张", 2: "1包 500张 单包", 3: "20包 整箱批发"}[idx]
-            title = f"{keyword} {spec}"
-        elif "88A" in keyword:
-            title = {
-                1: "惠普(HP) CC388A 88A 原装碳粉盒 硒鼓",
-                2: "适用惠普 88A 碳粉盒 兼容 M126a M1136 国产",
-                3: "惠普 88A 碳粉盒 原装 再生 得力388AXT",
-            }[idx]
-        else:
-            title = f"{keyword} 商用办公款 {platform_titles.get(source_type, '')}"
-        rows.append(
-            {
-                "goodsId": f"{source_type}{page}{idx}0001",
-                "sourceType": source_type,
-                "title": title,
-                "shopName": "京东自营官方旗舰店" if source_type == 2 else "品牌专营店",
-                "originalPrice": 1299 - idx * 10,
-                "actualPrice": 92.5 if "复印纸" in keyword else 1099 - idx * 50,
-                "couponPrice": None,
-                "commission": 12.5,
-                "monthSales": 3000 + idx,
-                "picUrl": "https://example.com/p.jpg",
-            }
-        )
+    rows = []
+    for channel in channels:
+        for idx in (1, 2, 3):
+            if "复印纸" in keyword:
+                spec = {1: "5包箱装 2500张", 2: "1包 500张 单包", 3: "20包 整箱批发"}[idx]
+                title = f"{keyword} {spec} c{channel}"
+            elif "88A" in keyword:
+                title = {
+                    1: "惠普(HP) CC388A 88A 原装碳粉盒 硒鼓",
+                    2: "适用惠普 88A 碳粉盒 兼容 M126a M1136 国产",
+                    3: "惠普 88A 碳粉盒 原装 再生 得力388AXT",
+                }[idx] + f" c{channel}"
+            else:
+                title = f"{keyword} 商用办公款 {platform_titles.get(channel, '')} c{channel}i{idx}"
+            rows.append(
+                {
+                    "goodsId": f"{channel}{page}{idx}0001",
+                    "sourceType": channel,
+                    "title": title,
+                    "shopName": "京东自营官方旗舰店" if channel == 2 else f"品牌专营店{channel}",
+                    "originalPrice": 1299 - idx * 10,
+                    "actualPrice": 92.5 if "复印纸" in keyword else 1099 - idx * 50,
+                    "couponPrice": None,
+                    "commission": 12.5,
+                    "monthSales": 3000 + idx,
+                    "picUrl": f"https://img.alicdn.com/bao/uploaded/i{idx}/sample.jpg",
+                }
+            )
     return {"code": 200, "message": "ok", "data": rows}
 
 
@@ -274,13 +276,15 @@ async def run() -> int:
             str([q["keyword"] for q in body["queries"] if q["kind"] == "consumable"]),
         )
         primary = next(q for q in body["queries"] if q["kind"] == "primary")
-        check("主查询有结果", primary["count"] == 3, str(primary["count"]))
+        check("主查询有结果", primary["count"] > 0, str(primary["count"]))
         check("主查询 status=OK", primary["status"] == "OK", primary["status"])
-        first = primary["items"][0]
-        check("商品含 platform 字段", first["platform"] == "京东", first["platform"])
-        check("商品含 attributes.supply_type", "supply_type" in first["attributes"])
-        check("商品含 coupon_desc 字段", "coupon_desc" in first)
-        check("整机/耗材类不做单价折算", first["unit_price"] is None, str(first["unit_price"]))
+        # source=0 扇出后 items 是 7 家并集、顺序按渠道号，第一行不一定来自京东——
+        # 按渠道挑一行来断言字段（扇出后"第一行是谁"不再是契约）。
+        jd = next(i for i in primary["items"] if i["source"] == 2)
+        check("商品含 platform 字段", jd["platform"] == "京东", jd["platform"])
+        check("商品含 attributes.supply_type", "supply_type" in jd["attributes"])
+        check("商品含 coupon_desc 字段", "coupon_desc" in jd)
+        check("整机/耗材类不做单价折算", jd["unit_price"] is None, str(jd["unit_price"]))
         consumable_q = next(q for q in body["queries"] if q["kind"] == "consumable")
         tiers = [i["attributes"]["supply_type"] for i in consumable_q["items"]]
         check(
@@ -293,7 +297,14 @@ async def run() -> int:
             for i in consumable_q["items"]
             if i["attributes"].get("supply_tier") == "oem_likely"
         ]
-        check("带原厂前缀的原装款标注 supply_tier=oem_likely", len(oem) == 1, str(len(oem)))
+        # 关联查询（耗材）**不扇出**，假上游对 source=0 回 1/2/3 三家 × 3 行，
+        # 所以带原厂前缀的那一行会出现 3 次（每渠道一次）。
+        check(
+            "带原厂前缀的原装款标注 supply_tier=oem_likely",
+            len(oem) >= 1 and len(oem) == len({i["source"] for i in consumable_q["items"] if
+                                               i["attributes"].get("supply_tier") == "oem_likely"}),
+            str(len(oem)),
+        )
         check(
             "标称原装的再生品 supply_tier 降级为 compatible",
             any(
@@ -302,8 +313,8 @@ async def run() -> int:
             ),
         )
         check(
-            "channels_covered 由实际数据推导（source=0 实测只有 1/2/3）",
-            {c["source"] for c in body["channels_covered"]} == {1, 2, 3},
+            "channels_covered 由实际数据推导（source=0 扇出后覆盖全部渠道）",
+            {c["source"] for c in body["channels_covered"]} == {1, 2, 3, 4, 5, 7, 8},
             json.dumps(body["channels_covered"], ensure_ascii=False),
         )
         check("未命中日志未被写入", not log_path.exists())
@@ -697,6 +708,10 @@ async def run() -> int:
             )
 
         print("\n[14] 渠道（source）语义：用户的筛选不能被内部编排改掉")
+        # 上面 [9] 用 fail_search_times=99 把上游换成了"永远 5xx"的桩，之后一直没换回来。
+        # 本节要测的是**正常的**覆盖范围，必须先装一个干净的上游——
+        # 否则扇出 7 家全挂，channels_covered 恒为空，测出来的是 [9] 的残留状态。
+        await install_mock()
         for source, platform in ((2, "京东"), (3, "拼多多"), (0, "全部")):
             r = await api.get("/api/v1/search", params={"keyword": "惠普 M126a", "source": source})
             queries = r.json()["queries"]
@@ -705,9 +720,14 @@ async def run() -> int:
                 all(q["source"] == source and q["platform"] == platform for q in queries),
                 json.dumps([(q["kind"], q["source"]) for q in queries], ensure_ascii=False),
             )
-            check(f"source={source} 时覆盖范围由数据推导",
-                  all(c["source"] in (1, 2, 3) for c in r.json()["channels_covered"]),
-                  json.dumps(r.json()["channels_covered"], ensure_ascii=False))
+
+        # source=0 扇出后覆盖全部渠道；显式渠道只覆盖它自己
+        body0 = (await api.get("/api/v1/search", params={"keyword": "惠普 M126a", "source": 0})).json()
+        covered0 = {c["source"] for c in body0["channels_covered"]}
+        check("source=0 扇出覆盖全部 7 家渠道", covered0 == {1, 2, 3, 4, 5, 7, 8}, str(sorted(covered0)))
+        body2 = (await api.get("/api/v1/search", params={"keyword": "惠普 M126a", "source": 2})).json()
+        covered2 = {c["source"] for c in body2["channels_covered"]}
+        check("source=2 只覆盖京东（扇出不得越权）", covered2 == {2}, str(sorted(covered2)))
 
     await maishou.shutdown()
 

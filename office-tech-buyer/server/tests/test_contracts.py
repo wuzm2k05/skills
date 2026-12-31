@@ -179,8 +179,9 @@ class TestApiLogContext:
         assert entry["matched_by"] == "consumables"
         assert entry["queries"] >= 1
         assert entry["count"] > 0
-        assert entry["channels"] == [1, 2, 3]
-        assert entry["query_keywords"][0] == "惠普 M126a"
+        # source=0 扇出后覆盖 7 家——日志里的 channels 是**实际**拿到的渠道
+        assert entry["channels"] == [1, 2, 3, 4, 5, 7, 8]
+        assert "惠普 M126a" in entry["query_keywords"]
         assert entry["failed_queries"] == []
 
     async def test_search_line_flags_failed_queries(self, api: httpx.AsyncClient, install_upstream) -> None:
@@ -267,3 +268,38 @@ class TestOpsEndpointsAreNotBlocking:
         assert stats["total"] >= 1
         hits = (await api.get("/api/v1/ops/api-log/search", params={"q": "惠普"})).json()["hits"]
         assert hits and hits[0]["keyword"] == "惠普 M126a"
+
+class TestMetaExposesSearchCapabilities:
+    """``/meta`` 要下发**调用方需要据此决策**的平台知识。
+
+    客户端不该抄一份"页面上限是几""扇出覆盖哪几家""渠道会出现哪些状态"——
+    这些都由服务端持有（``skill-server-boundary.md`` §2.5 的同一原则）。
+    """
+
+    async def test_meta_carries_search_block(self, api: httpx.AsyncClient) -> None:
+        body = (await api.get("/api/v1/meta")).json()
+        search = body.get("search")
+        assert search, body
+
+        assert search["max_page"] == settings.max_page
+        # page 的语义要机器可读：第 N 页 = 各渠道各取第 N 页的并集
+        assert search["page_semantics"] == "each_channel_nth_page"
+        # 上游默认池（说明"为什么需要扇出"）
+        assert search["default_channels"] == [1, 2, 3]
+
+        fanout = search["fanout"]
+        assert fanout["enabled"] is True
+        assert [c["value"] for c in fanout["channels"]] == settings.fanout_channels
+        # 客户端要按这个枚举写"未覆盖/没货"的措辞
+        assert fanout["channel_statuses"] == [
+            "OK", "NO_RESULTS", "UPSTREAM_ERROR", "TIMEOUT"
+        ]
+        assert fanout["request_timeout_seconds"] == settings.fanout_upstream_timeout
+        assert fanout["budget_seconds"] == settings.search_budget_seconds
+
+    async def test_meta_does_not_leak_ops_data(self, api: httpx.AsyncClient) -> None:
+        """``/meta`` 只回能力，不回运维数据（日志路径、映射表条数之类）。"""
+        blob = json.dumps((await api.get("/api/v1/meta")).json(), ensure_ascii=False)
+        for leaked in ("log_path", "unmatched.log", "api.log", "mappings"):
+            assert leaked not in blob, leaked
+

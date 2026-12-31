@@ -12,6 +12,8 @@ from dataclasses import replace
 
 import pytest
 
+from app import config
+
 from app.config import Settings, settings
 
 
@@ -162,3 +164,38 @@ class TestDefaults:
         assert settings.api_log_max_bytes > settings.log_max_bytes
         assert settings.api_log_backup_count >= 0
         assert settings.api_log_value_max_chars > 0
+
+class TestFanoutSettings:
+    """扇出配置的解析与钳制：环境变量是运维唯一入口，必须有测试钉住。"""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("1,2,oops,8", [1, 2, 8]),        # 坏项逐个丢弃，而不是整串退回默认
+            ("1,2,3", [1, 2, 3]),             # 显式砍到三家（关掉扇出等价于上游默认池）
+            ("", [1, 2, 3, 4, 5, 7, 8]),      # 空串 = 没配置 → 默认全 7 家
+            ("2", [2]),
+        ],
+    )
+    def test_fanout_channels_parsing(self, monkeypatch, raw: str, expected: list[int]) -> None:
+        monkeypatch.setenv("OFFICE_BUYER_FANOUT_CHANNELS", raw)
+        patched = config.Settings()
+        assert patched.fanout_channels == expected
+
+    def test_max_page_is_clamped_to_at_least_one(self, monkeypatch) -> None:
+        """``MAX_PAGE=0`` 不能让接口自锁：``page=1`` 也会被 400 拒掉。"""
+        monkeypatch.setenv("OFFICE_BUYER_MAX_PAGE", "0")
+        assert config.Settings().max_page == 1
+
+    def test_budget_exceeds_single_request_timeout(self) -> None:
+        """总预算必须大于单请求上限，否则"给每家一次机会"是假的。"""
+        assert settings.search_budget_seconds > settings.fanout_upstream_timeout
+
+    def test_fanout_retries_is_at_least_one(self) -> None:
+        """至少尝试一次——0 会让扇出静默变成"从不发请求"。"""
+        assert settings.fanout_upstream_retries >= 1
+
+    def test_fanout_timeout_is_tighter_than_global(self) -> None:
+        """扇出的单请求上限必须紧于全局：7 家要挤在同一个客户端窗口里。"""
+        assert settings.fanout_upstream_timeout <= settings.upstream_timeout
+

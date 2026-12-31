@@ -45,7 +45,7 @@ uv run python -m app.main
 
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
-| GET | `/api/v1/search` | 品类识别 + 主设备/耗材/配件并发比价 |
+| GET | `/api/v1/search` | 品类识别 + 主设备/耗材/配件并发比价；`source=0` **扇出**查全部渠道（见下） |
 | POST | `/api/v1/detail/batch` | **客户端唯一入口**：一次取回最多 20 行的购买链接、淘口令与**已校验的缩略图**（`results[].data.preview`） |
 | GET | `/api/v1/detail` | 单条详情，**兼容保留**（skill 端已不再使用，见下） |
 | GET | `/api/v1/consumable/unmatched` | 未命中关键词统计（**运维，不在 skill 端暴露**，用 curl 直调服务端） |
@@ -107,6 +107,49 @@ curl -X POST "http://localhost:11443/api/v1/detail/batch" -H 'Content-Type: appl
 curl "http://localhost:11443/api/v1/detail?source=2&id=123456789&preview_width=48"
 ```
 
+### 扇出：`source=0` 真的查全部渠道
+
+**问题**：上游的 `sourceType=0`（"全部"）实际只返回 1/2/3 三家。过去的后果不只是
+覆盖不全——调用方（宿主 AI）为了让答案可信，会**自己写循环逐渠道补搜**：
+线上日志实测同一个关键词被"全部 + 逐个渠道"搜了 8~10 次（调用间隔中位数 1.0s，
+是脚本循环而非人手动点），一次回答里 60~70% 的搜索调用是重复的。
+
+**做法**：`source=0` 的**主查询**由服务端并发查询 `OFFICE_BUYER_FANOUT_CHANNELS`
+（默认 7 家）再合并去重。
+
+| 维度 | 行为 |
+| :--- | :--- |
+| 触发 | **默认生效**，只对 `source=0` 的**主查询**。显式 `source=1..8` 行为完全不变；关联查询（耗材/配件/纸品）不扇出 |
+| 分页 | 第 N 页 = **各渠道各取第 N 页的并集**（上游 `source=0` 没有真正的第 2 页）。每页固定 7 次上游调用，无状态、无需缓存 |
+| 去重 | 键是 `title + shopName`（**不是 `goodsId`**——实测同一商品每次调用的 `goodsId` 都会变）。保留先到的那一行，丢掉的数量在 `duplicates_removed` |
+| 条数 | 每渠道上限 `OFFICE_BUYER_FANOUT_ITEM_LIMIT`（默认 20），合并后 ≤ 140 条 |
+| 延迟 | 典型 8~12s（上游 7 家并发 + 全局限速 `upstream_min_interval=0.15`），最坏由预算封顶 |
+| 超时 | 每家 `OFFICE_BUYER_FANOUT_UPSTREAM_TIMEOUT`（8s）× `FANOUT_UPSTREAM_RETRIES`（1 次）；整体 `OFFICE_BUYER_SEARCH_BUDGET`（30s）墙钟预算 |
+
+**两个关键的降级语义**（这是扇出最要紧的部分）：
+
+1. **单渠道失败绝不影响整次请求**：HTTP 仍 200，其余渠道照常返回。
+   若全军覆没则报 `UPSTREAM_ERROR`（**而不是 `NO_RESULTS`**——后者会让用户以为
+   "这个商品全网没有"，而真相是"这次没查成"）。
+2. **预算到点放弃慢渠道并如实标记**。三者含义严格区分：
+
+   | 出现位置 | 含义 |
+   | :--- | :--- |
+   | `queries[].channels` | **有数据** |
+   | `channels_attempted` 里 `NO_RESULTS` | 答了，但没货（如苏宁/唯品会只有第 1 页） |
+   | `channels_attempted` 里 `UPSTREAM_ERROR` / `TIMEOUT` + `uncovered_channels` | **本次未覆盖**，回答必须如实说明 |
+
+   只给"未覆盖"是不够的——"答了但没货"与"压根没答"对用户的含义完全不同。
+   `TIMEOUT` 只能由服务端判定（渠道自己看不到整体的截止时间）。
+
+**并发**：扇出有自己的闸门 `OFFICE_BUYER_FANOUT_CONCURRENCY`（默认 = 渠道数 7），
+并且**跳过**共用的 `upstream_concurrency`（默认 5）——否则 7 家会被压成队列，
+"一起发出"名存实亡（尤其当并发的 `detail` 也在抢那 5 个名额时）。
+放宽的只是**并发数**，出口速率仍由全局 `_RateLimiter` 兜住。
+
+**关掉扇出**：设 `OFFICE_BUYER_FANOUT_CHANNELS=1,2,3`（等价于上游默认池）。
+注意设成**空串**不是"关掉"，而是"没配置"→ 回退到全 7 家。
+
 ### `search` 响应结构
 
 ```jsonc
@@ -120,20 +163,34 @@ curl "http://localhost:11443/api/v1/detail?source=2&id=123456789&preview_width=4
   "attributes": { "consumable_type": "碳粉盒/硒鼓", "model_code": "CC388A / 88A",
                   "model_keywords": ["惠普 88A 碳粉盒"], "match_how": "key_substring" },
   "unit_calculation": null,         // 纸品/文具才有值，如 calculate_per_pack_price
-  "channels_covered": [             // 本次**实际**返回数据的渠道，不是请求参数的回显
-    { "source": 1, "platform": "淘宝/天猫", "count": 37 },
-    { "source": 2, "platform": "京东",      "count": 42 },
-    { "source": 3, "platform": "拼多多",     "count": 39 }
+  "channels_covered": [             // 本次**实际**返回数据的渠道（由数据推导，非请求参数回显）
+    { "source": 1, "platform": "淘宝/天猫", "count": 21 },
+    { "source": 2, "platform": "京东",      "count": 21 },
+    { "source": 3, "platform": "拼多多",     "count": 21 },
+    { "source": 4, "platform": "苏宁",      "count": 19 },
+    { "source": 5, "platform": "唯品会",     "count": 20 },
+    { "source": 7, "platform": "抖音",      "count": 21 },
+    { "source": 8, "platform": "快手",      "count": 21 }
   ],
   "queries": [
     {
       "keyword": "惠普 HP LaserJet Pro MFP M126a",
       "kind": "primary",            // primary | consumable | accessory | variant
       "label": "主设备/主商品",
+      "source": 0,                  // 用户要的是"全部"——如实回显，不因扇出而改
       "platform": "全部",
       "status": "OK",               // OK | NO_RESULTS | UPSTREAM_ERROR
-      "count": 40,
-      "channels": [ { "source": 2, "platform": "京东", "count": 12 } ],
+      "count": 144,                 // 7 家合并去重后的条数
+      "fanout": true,               // 扇出专有：非扇出的查询**不带**这个键
+      "channels": [ { "source": 1, "platform": "淘宝/天猫", "count": 21 }, "…" ],
+      "channels_attempted": [       // 每个渠道本次的**确切结局**
+        { "source": 1, "platform": "淘宝/天猫", "status": "OK",           "count": 21 },
+        { "source": 4, "platform": "苏宁",      "status": "NO_RESULTS",   "count": 0 },
+        { "source": 7, "platform": "抖音",      "status": "TIMEOUT",       "count": 0 },
+        "…"
+      ],
+      "uncovered_channels": [7],    // = attempts 里 UPSTREAM_ERROR / TIMEOUT 的渠道
+      "duplicates_removed": 5,
       "items": [
         {
           "goodsId": "…", "source": 2, "platform": "京东",
@@ -159,10 +216,13 @@ curl "http://localhost:11443/api/v1/detail?source=2&id=123456789&preview_width=4
 > 供应类型一律看每行的 `attributes.supply_type`（文本信号）与
 > `attributes.supply_tier`（更保守的旁路判断）。
 
-> ⚠️ **`source=0`（"全部"）实测只覆盖淘宝/天猫、京东、拼多多三家**。跨 8 个
-> 关键词 × 2 页的并集为 `{1:309, 2:320, 3:170}`，苏宁/唯品会/抖音/快手零条；
-> 而单独指定 `source=4/5/7/8` 各能返回 20 条。因此覆盖范围**必须**读
-> `channels_covered`，不要从请求参数推断。
+> ℹ️ **`source=0`（"全部"）由服务端扇出**：上游自身的 `sourceType=0` 只覆盖
+> 淘宝/天猫、京东、拼多多三家（跨 8 个关键词 × 2 页的并集 `{1:309, 2:320, 3:170}`），
+> 所以服务端对 `source=0` 的**主查询**并发查询全部渠道再合并去重。
+> 覆盖范围仍**必须**读 `channels_covered`（它由实际数据推导）；
+> `queries[].channels_attempted` 给出每个渠道的确切结局，
+> `uncovered_channels` 列出本次**没覆盖**的渠道。
+> 显式 `source=1..8` 行为不变（只查那一家）。详见「扇出」一节。
 
 纸品/文具类的 `unit_price` 结构：
 
@@ -462,6 +522,13 @@ jq -r 'select(.path|endswith("/detail/batch")) | .preview_reason' logs/api.log |
 | `OFFICE_BUYER_UPSTREAM_MIN_INTERVAL` | `0.15` | 上游最小请求间隔（秒），防限流 |
 | `OFFICE_BUYER_MAX_RELATED_QUERIES` | `2` | 每次搜索最多附加的关联查询数 |
 | `OFFICE_BUYER_MAX_ITEMS_PER_QUERY` | `40` | 每条查询返回的商品上限（见下方说明） |
+| `OFFICE_BUYER_FANOUT_CHANNELS` | `1,2,3,4,5,7,8` | `source=0` 扇出覆盖的渠道。想关掉扇出设 `1,2,3` |
+| `OFFICE_BUYER_FANOUT_CONCURRENCY` | `7` | 扇出对上游的并发；默认 = 渠道数（不做队列） |
+| `OFFICE_BUYER_FANOUT_ITEM_LIMIT` | `20` | 扇出路径**每渠道**条数上限（合并后 ≤ 140 条） |
+| `OFFICE_BUYER_FANOUT_UPSTREAM_TIMEOUT` | `8.0` | 扇出**单次上游请求**上限（紧于全局 15s：7 家要挤在同一个窗口里） |
+| `OFFICE_BUYER_FANOUT_UPSTREAM_RETRIES` | `1` | 扇出每渠道的尝试次数；失败已降级为"未覆盖"，不值得再等一个超时周期 |
+| `OFFICE_BUYER_SEARCH_BUDGET` | `30.0` | 一次 `search` 的墙钟总预算（客户端 60s 的一半）；到点放弃未返回的渠道并标记 |
+| `OFFICE_BUYER_MAX_PAGE` | `5` | `/search` 的页码上限（下限钳到 1）；随 `/meta` 下发给调用方 |
 | `OFFICE_BUYER_DETAIL_BATCH_CONCURRENCY` | `5` | `POST /detail/batch` 里"同时在飞的行数"上限。与 `UPSTREAM_CONCURRENCY` 是两道不同的闸：那个限对外出口速率，这个限行级并发 |
 | `OFFICE_BUYER_API_LOG_ENABLED` | `1` | 是否记录 API 访问日志（见 [第 4.3 节](#43-api-访问日志logsapilog回看用户查了什么)） |
 | `OFFICE_BUYER_API_LOG_MAX_BYTES` | `8388608` | API 日志单分片上限（字节） |
@@ -654,7 +721,7 @@ uv run python -X utf8 tests/smoke_test.py
 
 ```bash
 # 1. 映射命中：应返回 matched=true，queries 含 primary + consumable，
-#    channels_covered 应只出现 1/2/3（source=0 实测只覆盖这三家）
+#    channels_covered 应出现全部 7 家（source=0 由服务端扇出补齐）
 uv run python ../skill/scripts/main.py search --keyword="惠普 M126a"
 
 # 2. 未命中：应返回 matched=false，同时 logs/unmatched.log 新增一行
@@ -702,4 +769,5 @@ curl "http://localhost:11443/api/v1/consumable/unmatched?limit=200"
 - **同关键词两次请求结果偶尔整批换**：7 个关键词 × 3 组实测 Jaccard 0.72–1.0
   （多数在 0.9 以上），但低谷出现过 0.72。做「这条查询有没有用」的判断时仍应
   多轮并集，单轮对比会被噪声淹没。
-- **`sourceType=0` 只覆盖 1/2/3**：苏宁、唯品会、抖音、快手需要显式传 `source=4/5/7/8`。
+- **`sourceType=0` 只覆盖 1/2/3**：这是上游行为，已由**服务端的扇出**补齐——
+  `source=0` 会并发查全部渠道（见「扇出」一节），调用方无需再逐渠道补搜。

@@ -56,6 +56,31 @@ def _list(name: str, default: tuple[str, ...]) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def _int_list(name: str, default: tuple[int, ...]) -> list[int]:
+    """逗号分隔的整数列表；解析不出的项**逐个丢弃**，全烂了才退回默认值。
+
+    逐个丢弃是有意的：把 ``1,2,oops,8`` 整串退回默认值，等于运维改错一个字就
+    静默变回"全 7 家"，而他以为已经砍到 3 家——这种"配置看着生效实则没生效"最难查。
+
+    **空值退回默认值**（而不是返回空列表）：``OFFICE_BUYER_FANOUT_CHANNELS=""``
+    与"没设这个变量"是同一件事。想关掉扇出请显式设成 ``1,2,3``
+    （结果等价于上游默认池），而不是留空——留空只会静默变回全 7 家。
+    """
+    raw = os.getenv(name)
+    if raw in (None, ""):
+        return list(default)
+    parsed: list[int] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            parsed.append(int(item))
+        except ValueError:
+            continue
+    return parsed or list(default)
+
+
 # --------------------------------------------------------------------------- #
 # 平台渠道定义（与 maishou88 上游 sourceType 对齐）
 # --------------------------------------------------------------------------- #
@@ -212,9 +237,73 @@ class Settings:
         default_factory=lambda: _int("OFFICE_BUYER_DETAIL_BATCH_CONCURRENCY", 5)
     )
 
+    # ---- 扇出：让 source=0（"全部"）真的查全部渠道 ----
+    #: 扇出覆盖哪些渠道。
+    #:
+    #: **为什么需要扇出**：上游 ``sourceType=0`` 的默认池实测**只含 1/2/3**
+    #: （淘宝天猫/京东/拼多多）——跨 8 个关键词 × 2 页的并集是 ``{1:309, 2:320, 3:170}``，
+    #: 苏宁/唯品会/抖音/快手零条；而**单独指定** ``source=4/5/7/8`` 却各有 20 条。
+    #: 所以"全部"过去既不等于全部，又逼得调用方自己逐渠道补搜（线上日志实测：同一个词
+    #: 被"全部 + 逐个渠道"搜了 8~10 次）。这里改成服务端并发查这 7 家再合并。
+    #:
+    #: 可配置的意义：上游对渠道有风控（README 记过渠道被砍的实证），必要时砍到 5 家
+    #: （``1,2,3,7,8``，丢开实测只有第 1 页的苏宁/唯品会）或临时缩到 ``1,2,3``。
+    fanout_channels: list[int] = field(
+        default_factory=lambda: _int_list("OFFICE_BUYER_FANOUT_CHANNELS", (1, 2, 3, 4, 5, 7, 8))
+    )
+    #: 扇出时对上游的并发。**默认等于渠道数**（当前 7）：扇出要的是"7 家一起发出"，
+    #: 若沿用全局的 ``upstream_concurrency=5``，慢渠道会占着名额让其它家排队，
+    #: 极端情况下后面的渠道还没发出去预算就到了。
+    fanout_concurrency: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_FANOUT_CONCURRENCY", 7)
+    )
+    #: 扇出路径**每个渠道**保留的商品数上限。
+    #:
+    #: 与 ``max_items_per_query`` 分开是有意的：那个 40 是针对"单次查询里多渠道路由按
+    #: 相关度交错返回"的截断偏斜问题；扇出后每家是**独立一次查询**，不存在交错，
+    #: 而 7 家 × 40 = 280 条会让响应体量翻三倍（实测单条约 780 字节 → 约 213KB）。
+    #: 取 20：7 家合计 ≤ 140 条，而一次回答真正渲染的只有 5~15 行。
+    fanout_item_limit: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_FANOUT_ITEM_LIMIT", 20)
+    )
+    #: 扇出路径的**单次上游请求**上限（秒）。
+    #:
+    #: 必须比全局 ``upstream_timeout`` 紧：全局路径单渠道最坏是
+    #: ``retries(3) × 15s + 退避`` ≈ 46s，已经逼近客户端的 60s 超时；扇出把 7 份超时
+    #: 风险压进**同一个**窗口，任何一家都不该独占这么久。8s 对应实测最慢渠道（抖音
+    #: 6.02s）仍有余量。
+    fanout_upstream_timeout: float = field(
+        default_factory=lambda: _float("OFFICE_BUYER_FANOUT_UPSTREAM_TIMEOUT", 8.0)
+    )
+    #: 扇出路径的**重试次数**（含首次）。取 1 = 不重试：扇出已经把"某家没答上来"降级成
+    #: "这一家这次没覆盖"（其余渠道照常返回），没必要为它再等一个超时周期。
+    fanout_upstream_retries: int = field(
+        default_factory=lambda: _int("OFFICE_BUYER_FANOUT_UPSTREAM_RETRIES", 1)
+    )
+    #: 一次 ``search`` 的**墙钟总预算**（秒）。
+    #:
+    #: 到点就对尚未返回的渠道**放弃并如实标记**（``status: TIMEOUT``、不进
+    #: ``channels_covered``），已拿到的照常返回——绝不把一次扇出变成一个整体失败。
+    #: 取 30：客户端 ``urllib`` 超时是 60s，留一半给 TLS 握手、反代与网络抖动；
+    #: 实测典型扇出 8~12s，30s 相当于给最坏情况留了 2~3 倍余量。
+    search_budget_seconds: float = field(
+        default_factory=lambda: _float("OFFICE_BUYER_SEARCH_BUDGET", 30.0)
+    )
+
     # ---- 业务策略 ----
     max_related_queries: int = field(
         default_factory=lambda: _int("OFFICE_BUYER_MAX_RELATED_QUERIES", 2)
+    )
+    #: ``/search`` 允许的页码上限。
+    #:
+    #: 过去是路由里硬编码的 ``le=50``，但那个数字**从来不是真的**：上游 ``sourceType=0``
+    #: 翻到第 2 页起恒返回同一批（实测 page≥2 条数不增），单渠道里苏宁/唯品会也只有
+    #: 第 1 页。扇出把 page 重新定义为"各渠道各取第 N 页的并集"后，真实页深由渠道决定，
+    #: 所以这个上限要能配置，并随 ``/meta`` 下发给调用方（别让 skill 端再抄一份）。
+    #: **下限钳到 1**：`OFFICE_BUYER_MAX_PAGE=0` 会让 `page=1` 也被 400 拒掉，
+    #: 等于把整个接口关死——一个配置笔误不该有这种后果。
+    max_page: int = field(
+        default_factory=lambda: max(1, _int("OFFICE_BUYER_MAX_PAGE", 5))
     )
     #: 单条查询保留的商品数上限。
     #:

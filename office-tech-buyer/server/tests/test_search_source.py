@@ -93,19 +93,22 @@ class TestQueryPlanShape:
                 assert page == 1, pages
 
     async def test_channels_covered_is_actually_returned_data(self, api: httpx.AsyncClient) -> None:
-        """覆盖范围必须由**实际返回的数据**推导，不能由请求参数推导。"""
+        """覆盖范围必须由**实际返回的数据**推导，不能由请求参数推导。
+
+        ``source=0`` 走扇出：服务端并发查 7 家（假上游按传入的 source 返回，
+        所以 7 家各有数据）→ 覆盖全部 7 家。这正说明"全部"现在是名实相符的。
+        """
         body = (await api.get("/api/v1/search", params={"keyword": KEYWORD, "source": 0})).json()
         covered = {c["source"] for c in body["channels_covered"]}
-        # 假上游对 sourceType=0 会返回 1/2/3 三家
-        assert covered == {1, 2, 3}
+        assert covered == {1, 2, 3, 4, 5, 7, 8}
         assert all(c["count"] > 0 for c in body["channels_covered"])
 
     async def test_channels_covered_is_derived_from_items(self, api: httpx.AsyncClient) -> None:
         """``channels_covered`` 的**定义**是"实际拿到数据的渠道"，必须与 items 一致。
 
-        断言的是推导关系而不是某个固定集合：假上游不按 ``sourceType`` 过滤，
-        所以即便请求 ``source=2``，它回的行里也带着 1/2/3 三家的 ``source``——
-        响应如实报告这一点正是正确行为（覆盖范围绝不能由请求参数推断）。
+        断言的是**推导关系**而不是某个固定集合：假上游对显式渠道只回它自己的行，
+        所以 ``source=2`` 时覆盖范围就是 ``{2}``——但这不重要，重要的是它**等于**
+        把所有 ``items[].source`` 去重后的结果。覆盖范围绝不能由请求参数推断。
         """
         body = (await api.get("/api/v1/search", params={"keyword": KEYWORD, "source": 2})).json()
 
@@ -184,17 +187,34 @@ class TestParamValidation:
     async def test_keyword_length_bounded(self, api: httpx.AsyncClient) -> None:
         assert (await api.get("/api/v1/search", params={"keyword": "x" * 201})).status_code == 422
 
-    @pytest.mark.parametrize("page", [0, -1, 51, 1000])
+    @pytest.mark.parametrize("page", [0, -1])
     async def test_page_out_of_range(self, api: httpx.AsyncClient, page: int) -> None:
+        """非正整数由路由层 422 拒（``ge=1``）。"""
         r = await api.get("/api/v1/search", params={"keyword": KEYWORD, "page": page})
         assert r.status_code == 422
+
+    @pytest.mark.parametrize("page", [51, 1000])
+    async def test_page_beyond_max_page_rejected(self, api: httpx.AsyncClient, page: int) -> None:
+        """**超过上限由业务层 400 拒，而不是路由层的 422**。
+
+        上限来自 ``settings.max_page``（并随 ``/meta`` 下发），不再是硬编码的 50：
+        扇出把 page 重新定义为"各渠道各取第 N 页的并集"后，真实页深由渠道决定
+        （实测苏宁/唯品会只有第 1 页），所以这个边界必须是可配置的。
+        用 400 而不是 422：它是**取值范围之外的业务判断**，不是参数类型错误。
+        """
+        r = await api.get("/api/v1/search", params={"keyword": KEYWORD, "page": page})
+        assert r.status_code == 400
+        assert "max_page" in r.json()["detail"] or "上限" in r.json()["detail"]
 
     @pytest.mark.parametrize("source", [-1, 100])
     async def test_source_out_of_range(self, api: httpx.AsyncClient, source: int) -> None:
         r = await api.get("/api/v1/search", params={"keyword": KEYWORD, "source": source})
         assert r.status_code == 422
 
-    async def test_page_1_and_50_accepted(self, api: httpx.AsyncClient) -> None:
-        for page in (1, 50):
+    async def test_page_at_and_below_limit_accepted(self, api: httpx.AsyncClient) -> None:
+        """上限内（1 与该上限本身）都要能过。"""
+        from app.config import settings
+
+        for page in (1, settings.max_page):
             r = await api.get("/api/v1/search", params={"keyword": KEYWORD, "page": page})
             assert r.status_code == 200

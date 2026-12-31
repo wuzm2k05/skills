@@ -1,0 +1,12 @@
+# 技能包的换行约定 —— 与 server/.gitattributes 同一个理由，但方向相反：
+#
+# *.sh / Dockerfile 必须 LF（CRLF 的 .sh 拷到 Linux 会报 `\r': command not found`）；
+# *.bat / *.cmd 必须 **CRLF** —— cmd.exe 解析只有 LF 的批处理会出错
+# （实测：run.bat 用 LF 检出时，`if "%SCRIPT%"=="" (` 会被拆成 `CRIPT"=="" (` 之类的垃圾）。
+#
+# 仓库里 core.autocrlf=true 时，这里显式钉死，任何平台检出都得到正确行尾。
+
+*.sh     text eol=lf
+Dockerfile text eol=lf
+*.bat    text eol=crlf
+*.cmd    text eol=crlf

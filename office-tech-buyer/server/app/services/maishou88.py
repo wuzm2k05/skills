@@ -132,17 +132,52 @@ class MaishouClient:
         headers: dict[str, str],
         data: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        retries: int | None = None,
+        timeout: float | None = None,
+        bypass_gate: bool = False,
     ) -> dict[str, Any]:
+        """发一次上游请求并返回解析后的 JSON。
+
+        ``retries`` / ``timeout`` 是**按调用**覆盖默认策略的入口，供扇出使用：
+        扇出把 7 家的超时风险压进同一个总预算里，所以每一家都必须更紧
+        （见 ``settings.fanout_upstream_timeout`` / ``fanout_upstream_retries``），
+        而 ``detail`` 等路径继续用全局的宽松值。传 ``None`` = 用全局配置。
+
+        ``bypass_gate`` 供扇出路径使用：跳过**共用**的 ``self._semaphore``，由扇出
+        自己的闸门限流。这样做的理由是一个具体的失效模式——共用的
+        ``upstream_concurrency`` 默认 5，而扇出要"7 家一起发出"，两家会被压在门外
+        排队；更糟的是队列前还有人（并发的 ``detail`` 请求也抢这 5 个名额），
+        于是"7 家同时发出"退化成"7 家排成一列"，慢渠道吃掉的时间全落在总预算里。
+        **出口速率仍由全局 ``_RateLimiter``（``upstream_min_interval``）兜住**，
+        所以放宽的只是并发数，不是请求速率。
+        """
         await self.startup()
         last_exc: Exception | None = None
+        max_attempts = settings.upstream_retries if retries is None else max(1, retries)
 
-        for attempt in range(1, settings.upstream_retries + 1):
+        for attempt in range(1, max_attempts + 1):
             try:
-                async with self._semaphore:
+                if bypass_gate:
                     await self._limiter.acquire()
                     response = await self.client.request(
-                        method, url, headers=headers, data=data, json=json_body
+                        method,
+                        url,
+                        headers=headers,
+                        data=data,
+                        json=json_body,
+                        **({"timeout": timeout} if timeout is not None else {}),
                     )
+                else:
+                    async with self._semaphore:
+                        await self._limiter.acquire()
+                        response = await self.client.request(
+                            method,
+                            url,
+                            headers=headers,
+                            data=data,
+                            json=json_body,
+                            **({"timeout": timeout} if timeout is not None else {}),
+                        )
                 if response.status_code >= 500 or response.status_code == 429:
                     # 瞬时故障：值得退避重试
                     raise UpstreamError(
@@ -191,7 +226,7 @@ class MaishouClient:
                 if isinstance(exc, UpstreamError) and not exc.retryable:
                     # 确定性失败：第一次就停，不退避也不重试
                     break
-                if attempt >= settings.upstream_retries:
+                if attempt >= max_attempts:
                     break
                 # 指数退避 + 抖动，避免重试风暴
                 delay = settings.upstream_backoff * (2 ** (attempt - 1))
@@ -207,8 +242,17 @@ class MaishouClient:
         keyword: str,
         source: int = 0,
         page: int = 1,
+        *,
+        retries: int | None = None,
+        timeout: float | None = None,
+        bypass_gate: bool = False,
     ) -> list[dict[str, Any]]:
-        """搜索商品，返回原始行列表（上游 ``data`` 字段）。"""
+        """搜索商品，返回原始行列表（上游 ``data`` 字段）。
+
+        ``retries`` / ``timeout`` / ``bypass_gate`` 透传给 ``_request_json``：
+        扇出路径传紧的超时、更少的重试并跳过共用闸门（自己带闸门），
+        其它路径不传、沿用全局配置。
+        """
         payload = await self._request_json(
             "POST",
             settings.upstream_search_url,
@@ -224,6 +268,9 @@ class MaishouClient:
                 "sourceType": str(source),
                 "user_id": "",
             },
+            retries=retries,
+            timeout=timeout,
+            bypass_gate=bypass_gate,
         )
         rows = payload.get("data")
         if isinstance(rows, dict):

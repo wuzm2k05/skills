@@ -253,6 +253,37 @@ async def meta() -> dict[str, Any]:
             "required_params": ["source", "id"],
             "pic_url_required_for_preview": True,
         },
+        "search": {
+            # 页码上限由服务端持有（`settings.max_page`），别再让调用方抄一份 50
+            "max_page": settings.max_page,
+            # page 的语义（机器可读）：第 N 页 = 各渠道各取第 N 页的并集。
+            # 上游 sourceType=0 没有真正的第 2 页，所以这个语义是服务端定义的。
+            "page_semantics": "each_channel_nth_page",
+            # 上游 sourceType=0 的默认池：只有这三家。调用方据此知道"为什么需要扇出"
+            "default_channels": [1, 2, 3],
+            "fanout": {
+                "enabled": bool(settings.fanout_channels),
+                "channels": [
+                    {"value": channel, "label": SOURCE_NAMES.get(channel, f"渠道{channel}")}
+                    for channel in settings.fanout_channels
+                ],
+                "item_limit_per_channel": settings.fanout_item_limit,
+                "budget_seconds": settings.search_budget_seconds,
+                "request_timeout_seconds": settings.fanout_upstream_timeout,
+                "retries": settings.fanout_upstream_retries,
+                # 客户端据此决定"未覆盖"要怎么措辞；四种结局的含义见 notes
+                "channel_statuses": ["OK", "NO_RESULTS", "UPSTREAM_ERROR", "TIMEOUT"],
+                "notes": (
+                    "source=0（全部）会**并发查询以上全部渠道**再合并去重；上游自己的 "
+                    "sourceType=0 只返回 default_channels。每条主查询带 "
+                    "queries[].channels_attempted 给出**每个渠道的确切结局**："
+                    "OK=有数据；NO_RESULTS=答了但没货（如苏宁/唯品会只有第 1 页）；"
+                    "UPSTREAM_ERROR/TIMEOUT=本次未覆盖（见 uncovered_channels）。"
+                    "覆盖范围请读 channels_covered，不要从请求参数推断；"
+                    "「答了但没货」不能说成「未覆盖」，反之亦然。"
+                ),
+            },
+        },
     }
 
 

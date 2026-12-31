@@ -48,8 +48,12 @@ class TestMatchedSearch:
 
         primary = next(q for q in body["queries"] if q["kind"] == "primary")
         assert primary["status"] == "OK"
-        assert primary["count"] == 3
+        # source=0 扇出后主查询是 7 家的并集（假上游每家回 3 行）
+        assert primary["count"] == 21
         assert primary["platform"] == "全部"
+        assert primary["fanout"] is True
+        assert primary["uncovered_channels"] == []
+        assert [a["source"] for a in primary["channels_attempted"]] == [1, 2, 3, 4, 5, 7, 8]
 
     async def test_consumable_query_carries_its_model_label(
         self, api: httpx.AsyncClient
@@ -67,12 +71,13 @@ class TestMatchedSearch:
     async def test_items_carry_platform_and_price_fields(self, api: httpx.AsyncClient) -> None:
         r = await api.get("/api/v1/search", params={"keyword": "惠普 M126a"})
         primary = next(q for q in r.json()["queries"] if q["kind"] == "primary")
-        first = primary["items"][0]
+        # source=0 扇出后 items 是 7 家并集，顺序按渠道号（1 在前）——
+        # 这里按渠道挑一行来断言字段，而不是假设第一行就是京东。
+        jd = next(i for i in primary["items"] if i["source"] == 2)
 
-        assert first["platform"] == "京东"
-        assert first["source"] == 2
-        assert first["actualPrice"] == 1049.0
-        assert first["coupon_desc"].startswith("原价 ¥")
+        assert jd["platform"] == "京东"
+        assert jd["actualPrice"] == 1049.0
+        assert jd["coupon_desc"].startswith("原价 ¥")
 
     async def test_items_expose_only_quote_fields(self, api: httpx.AsyncClient) -> None:
         """每条商品只回比价字段。
@@ -139,12 +144,16 @@ class TestMatchedSearch:
     async def test_channels_covered_reflects_actual_data_not_request(
         self, api: httpx.AsyncClient
     ) -> None:
-        """source=0 声称「全部」，覆盖范围必须由实际返回的数据推导。"""
+        """source=0 声称「全部」，覆盖范围必须由实际返回的数据推导。
+
+        扇出后它应当**真的是全部**——上游 sourceType=0 只回 1/2/3，是服务端并发了
+        7 家才凑齐的（假上游按传入的 source 返回：0 → 默认池、显式渠道 → 它自己）。
+        """
         r = await api.get("/api/v1/search", params={"keyword": "惠普 M126a", "source": 0})
         body = r.json()
 
         covered = {c["source"] for c in body["channels_covered"]}
-        assert covered == {1, 2, 3}
+        assert covered == {1, 2, 3, 4, 5, 7, 8}
         assert all(c["count"] > 0 for c in body["channels_covered"])
 
     async def test_hardware_match_returns_accessory_keywords(self, api: httpx.AsyncClient) -> None:
@@ -317,10 +326,17 @@ class TestUpstreamFailure:
     async def test_transient_failure_recovers_within_retries(
         self, api: httpx.AsyncClient, install_upstream
     ) -> None:
-        # 上游抖动 2 次后恢复；未命中路径只发 1 条查询，重试次数可确定预测。
-        # OFFICE_BUYER_UPSTREAM_RETRIES 默认 3，因此第 3 次尝试应当成功。
+        """通往上游的**全局**重试策略仍然有效（这条用例走非扇出路径）。
+
+        扇出路径**刻意不重试**（``fanout_upstream_retries=1``）：它的失败已经降级成
+        "这一家本次未覆盖"，不值得再等一个超时周期。所以这里用 ``source=1``
+        走直连路径来测全局重试——上游抖动 2 次后恢复，第 3 次尝试应当成功
+        （``upstream_retries`` 默认 3）。
+        """
         await install_upstream(search_fail_times=2)
-        r = await api.get("/api/v1/search", params={"keyword": "未命中的抖动测试词"})
+        r = await api.get(
+            "/api/v1/search", params={"keyword": "未命中的抖动测试词", "source": 1}
+        )
 
         assert r.json()["queries"][0]["status"] == "OK"
         assert r.json()["queries"][0]["count"] == 3

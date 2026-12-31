@@ -93,10 +93,14 @@ class TestSearchIsLogged:
         assert entry["matched_by"] == "none"
 
     async def test_records_channels_actually_covered(self, api: httpx.AsyncClient) -> None:
-        """记的是**实际覆盖**的渠道（不是请求参数），便于回看"那次到底搜了哪几家"。"""
+        """记的是**实际覆盖**的渠道（不是请求参数），便于回看"那次到底搜了哪几家"。
+
+        ``source=0`` 扇出后覆盖全部 7 家——这正是"记的是实际数据"的最好证明：
+        上游对 ``sourceType=0`` 只回 1/2/3，是多出来的那四家由服务端补齐的。
+        """
         await api.get("/api/v1/search", params={"keyword": "惠普 M126a"})
         entry = read_lines()[-1]
-        assert entry["channels"] == [1, 2, 3]
+        assert entry["channels"] == [1, 2, 3, 4, 5, 7, 8]
 
 
 class TestDetailIsLogged:

@@ -1,7 +1,3 @@
-# /// script
-# requires-python = ">=3.11"
-# dependencies = []
-# ///
 """办公设备易采买 —— 技能端 CLI（极轻量 HTTP 转发器）。
 
 设计原则：**零业务逻辑**。本脚本只做三件事：
@@ -11,7 +7,9 @@
 3. 把云端返回的 JSON 原样打印到 stdout。
 
 所有请求头伪装、上游限流、品类与耗材映射、未命中日志落盘都在云端完成。
-仅依赖 Python 标准库（``urllib``），无需安装任何三方包。
+仅依赖 Python 标准库（``urllib``），无需安装任何三方包——**也不需要 uv**：
+用 ``scripts/run.sh``（Windows 上是 ``scripts\\run.bat``）启动，它会自找一个可用的
+解释器（优先平台自带的那个）。真实最低版本约 3.8，见入口脚本的探测顺序。
 
 **版本号的唯一来源是 ``SKILL.md`` 的 frontmatter**：本脚本每次启动时从中读一次
 （见 ``skill_version()``），不再自己写一份常量——两处手写必然漂移。
@@ -88,7 +86,6 @@ SOURCE_LABELS = {
     7: "抖音",
     8: "快手",
 }
-MAX_PAGE = 50
 
 #: 除 ``search``/``detail-batch`` 自身状态外，只要出现这些标记就以非零码退出
 FATAL_STATUSES = {
@@ -118,13 +115,20 @@ def source_arg(value: str) -> str:
 
 
 def page_arg(value: str) -> str:
-    """``--page`` 校验器：必须是 1~``MAX_PAGE`` 的整数，否则本地报错。"""
+    """``--page`` 校验器：只要求是正整数。
+
+    **刻意不在本地设上限**：真实页深由云端渠道决定（实测苏宁/唯品会只有第 1 页），
+    上限随 `/meta` 的 ``search.max_page`` 下发——本地抄一份只会造成
+    "云端放宽了、客户端还在按旧表拒"这类漂移（与 ``preview_width_arg`` 同一个理由）。
+    超上限时云端返回 400，客户端会标成 HTTP_ERROR（退出码 2），
+    宿主 AI 据此重新决策，而不是把空结果当成"没搜到"。
+    """
     try:
         number = int(value)
     except ValueError:
         raise argparse.ArgumentTypeError(f"页码必须是整数，收到 {value!r}")
-    if not 1 <= number <= MAX_PAGE:
-        raise argparse.ArgumentTypeError(f"页码必须在 1~{MAX_PAGE} 之间，收到 {number}")
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"页码必须 ≥ 1，收到 {number}")
     return str(number)
 
 
@@ -277,7 +281,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="渠道 0:全部 1:淘宝/天猫 2:京东 3:拼多多 4:苏宁 5:唯品会 7:抖音 8:快手",
     )
     search_parser.add_argument(
-        "--page", type=page_arg, default="1", help=f"页码，默认 1（上限 {MAX_PAGE}）"
+        "--page",
+        type=page_arg,
+        default="1",
+        help=(
+            "页码，默认 1。**上限由云端决定**（真实页深取决于各渠道），"
+            "用 `meta` 子命令查 `search.max_page`；超限云端返回 400。"
+        ),
     )
 
     detail_batch = sub.add_parser(

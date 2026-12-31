@@ -23,22 +23,9 @@ metadata:
   openclaw:
     emoji: "🖨️"
     icon: "_icon.png"
-    requires:
-      bins:
-        - uv
-    install:
-      - id: uv-brew
-        kind: brew
-        formula: uv
-        bins:
-          - uv
-        label: Install uv (brew)
-      - id: uv-pip
-        kind: pip
-        formula: uv
-        bins:
-          - uv
-        label: Install uv (pip)
+    # 零安装依赖：不声明 requires.bins。scripts/ 下两个脚本是纯标准库 Python（约 3.8+），
+    # 用 WorkBuddy 自带的解释器跑即可——入口脚本 scripts/run.sh（Windows 用 run.bat）
+    # 会自己找到它，所以既不需要 uv，也不需要用户装 Python。详见 run.sh 顶部说明。
     env:
       - name: OFFICE_BUYER_SERVER_URL
         description: "云端比价服务地址，默认 https://api.ninenode.com/api/office-buyer（本机自测填 http://localhost:11443）"
@@ -51,8 +38,9 @@ metadata:
 
 ```yaml
 # 渠道参数
-# ⚠️ source=0（"全部"）只覆盖 1/2/3 三家，苏宁/唯品会/抖音/快手需要显式指定。
-#    覆盖范围以响应里的 channels_covered 为准，不要从该参数推断。
+# ℹ️ source=0（"全部"）
+#    覆盖范围一律以响应里的 channels_covered 为准；
+#    queries[].uncovered_channels 列出**本次没覆盖**的渠道。
 source:
   0: 全部
   1: 淘宝/天猫
@@ -66,20 +54,30 @@ source:
 
 ## 命令说明
 
+> **怎么启动脚本**：下面全部命令都用 `sh scripts/run.sh <脚本> …`。
+> 它是一个**零安装**入口——自己找可用的 Python（优先 WorkBuddy 自带的那个），
+> 所以**不需要 uv、也不需要你装 Python**。
+> - Windows 宿主（cmd/PowerShell）：用 `scripts\run.bat <脚本> …`
+>   ⚠️ **Windows 下含空格的参数必须用双引号**：`--keyword="惠普 M126a"`。
+>   cmd 只认双引号（单引号不是引号），写成 `--keyword='惠普 M126a'` 会被拆成两个参数，
+>   报 `unrecognized arguments: M126a`。POSIX shell 上单双引号都可以（下面示例用单引号）。
+> - 参数原样透传；解释器找不到时退出码 **127**（并打印排查步骤）。
+> - 想看它到底挑了哪个解释器：`sh -x scripts/run.sh …` 或直接读 `scripts/run.sh` 的探测顺序。
+
 ### 搜索设备或耗材
 
 ```shell
 # 主设备/整机
-uv run scripts/main.py search --source=0 --keyword='惠普 M126a'
-uv run scripts/main.py search --source=0 --keyword='戴尔 PowerEdge R750'
-uv run scripts/main.py search --source=0 --keyword='联想 ThinkCentre M730q 台式机'
-uv run scripts/main.py search --source=0 --keyword='A4 复印纸 70g'
+sh scripts/run.sh main.py search --source=0 --keyword='惠普 M126a'
+sh scripts/run.sh main.py search --source=0 --keyword='戴尔 PowerEdge R750'
+sh scripts/run.sh main.py search --source=0 --keyword='联想 ThinkCentre M730q 台式机'
+sh scripts/run.sh main.py search --source=0 --keyword='A4 复印纸 70g'
 
 # 配套耗材：品牌 + 产品名 + 耗材类别词（两轮兜底，详见下节）
-uv run scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
+sh scripts/run.sh main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
 
 # 指定渠道与页码
-uv run scripts/main.py search --source=2 --keyword='奔图 P2200' --page=2
+sh scripts/run.sh main.py search --source=2 --keyword='奔图 P2200' --page=2
 ```
 
 **退出码**：`0` 成功；`1` 没指定子命令；`2` 这次调用失败——包括**参数不合法**（`--source`
@@ -87,13 +85,10 @@ uv run scripts/main.py search --source=2 --keyword='奔图 P2200' --page=2
 服务端 4xx、上游异常、连不上云端。**看到退出码 2 就不要把输出当比价结果渲染**，先把
 报错原因原样告诉用户并修正参数。
 
-> ⚠️ 别把 `--source=99` 之类当成"扩大覆盖"：服务端不校验具体渠道值，旧版会把非法值当成
-> 一次正常查询、静默返回 0 条结果，让回答写成"未检索到商品"。现在这种参数在本地直接报错。
-
 ### 查询购买详情（**一次回答只调这一次**）
 
 ```shell
-uv run scripts/main.py detail-batch --preview-width=48 \
+sh scripts/run.sh main.py detail-batch --preview-width=48 \
   --items='[{"source":1,"id":"NB0b...","pic_url":"https://img.alicdn.com/..."},
             {"source":2,"id":"ELTq...","pic_url":"https://img14.360buyimg.com/..."}]'
 ```
@@ -146,12 +141,12 @@ uv run scripts/main.py detail-batch --preview-width=48 \
 
 ```shell
 # 第 1 轮：用型号做基线，从标题读出「品牌 = 小米、产品名 = 台式净饮机」
-uv run scripts/main.py search --source=0 --keyword='MRH152'
+sh scripts/run.sh main.py search --source=0 --keyword='MRH152'
 
 # 第 2 轮：换成品牌 + 产品名 + 类别词 —— 官方店在这里
-uv run scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
-uv run scripts/main.py search --source=0 --keyword='惠普 多功能一体机 墨盒'
-uv run scripts/main.py search --source=0 --keyword='戴尔 服务器 硬盘托架'
+sh scripts/run.sh main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
+sh scripts/run.sh main.py search --source=0 --keyword='惠普 多功能一体机 墨盒'
+sh scripts/run.sh main.py search --source=0 --keyword='戴尔 服务器 硬盘托架'
 ```
 
 - **为什么第二轮不带型号**：**家电/数码品类的官方标题不写型号代码**——小米官方写
@@ -210,7 +205,7 @@ uv run scripts/main.py search --source=0 --keyword='戴尔 服务器 硬盘托�
 （表格行高 = 该行各单元格高度的最大值）、为什么取最高行、以及尺寸表为什么从云端查。
 
 > ⚠️ 两条别踩：**不要在本地维护"支持哪些尺寸"的名单**（各 CDN 接受度不同，
-> 用 `uv run scripts/main.py meta` 查云端）；**渲染时读 `data.preview.width`（实际值），
+> 用 `sh scripts/run.sh main.py meta` 查云端）；**渲染时读 `data.preview.width`（实际值），
 > 不要读你请求的那个值**（吸附时不一致，如请求 96 实际 100）。
 
 ### 交付前自检（强制）
@@ -219,8 +214,8 @@ uv run scripts/main.py search --source=0 --keyword='戴尔 服务器 硬盘托�
 说明购买链接没写进表格，必须按它给出的 `instruction` 重新生成，不得直接输出：
 
 ```shell
-uv run scripts/check_answer.py --file /tmp/answer.md   # 回答已落盘（推荐）
-cat /tmp/answer.md | uv run scripts/check_answer.py    # 从标准输入
+sh scripts/run.sh check_answer.py --file /tmp/answer.md   # 回答已落盘（推荐）
+cat /tmp/answer.md | sh scripts/run.sh check_answer.py    # 从标准输入
 ```
 
 退出码 `0` 通过，`1` 有必须修正项，`2` 输入有问题。产物为 JSON：`violations`
@@ -256,7 +251,7 @@ export OFFICE_BUYER_SERVER_URL='http://localhost:11443'
 - **区分供应类型**：原装与第三方兼容耗材必须分栏或分行展示，不得混价比较。
 - **纸品按单价横比**：复印纸/文具类必须折算到「¥/包」「¥/卷」「¥/支」再比较总价。
 - **必附数据来源声明**。
-- **交付前跑自检**：`uv run scripts/check_answer.py`，退出码非 0 必须重新生成（见上）。
+- **交付前跑自检**：`sh scripts/run.sh check_answer.py`，退出码非 0 必须重新生成（见上）。
 
 ## 关于脚本
 

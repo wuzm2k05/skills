@@ -6,7 +6,7 @@
 
 ## 0. 处理流程（先做什么）
 
-1. 调用 `sh scripts/run.sh main.py search --source=0 --keyword='{关键词}'` 搜主设备。
+1. 调用 `python3 scripts/main.py search --source=0 --keyword='{关键词}'` 搜主设备。
 2. **先读返回 JSON 顶层的 `matched` 字段**：
    - `matched: true` → 云端已命中映射表，`queries` 中已包含主设备 + 耗材/配件结果，直接渲染。
    - `matched: false` → 按第 1 节走**两轮兜底**：第一轮用型号读出品牌与产品名，
@@ -58,7 +58,7 @@
 是为了读出「这台机器是什么」**：
 
 ```shell
-sh scripts/run.sh main.py search --source=0 --keyword='MRH152'
+python3 scripts/main.py search --source=0 --keyword='MRH152'
 ```
 
 从返回的 `items[].title` 里提取两样东西：
@@ -87,10 +87,10 @@ sh scripts/run.sh main.py search --source=0 --keyword='MRH152'
 
 ```shell
 # ✅ 对：品牌 + 产品名 + 耗材词 —— 官方店回来了
-sh scripts/run.sh main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
+python3 scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
 
 # ❌ 错：把型号加回去 —— 官方店归零（见本节开头的对比表）
-sh scripts/run.sh main.py search --source=0 --keyword='小米 台式净饮机 滤芯 MRH152'
+python3 scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤芯 MRH152'
 ```
 
 类别词按「这台机器消耗什么」选，**一次只加一个**：
@@ -136,7 +136,7 @@ sh scripts/run.sh main.py search --source=0 --keyword='小米 台式净饮机 �
 只有当某一边确实为空时才各补一轮（不加后缀，见下）：
 
 ```shell
-sh scripts/run.sh main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
+python3 scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
 ```
 
 > **不要再加「原装」「适用」后缀，也不要再加回型号代码**。上游对这几个词都不做筛选：
@@ -242,10 +242,10 @@ sh scripts/run.sh main.py search --source=0 --keyword='小米 台式净饮机 �
 
 ```shell
 # 多数情况：不传 → 服务端缺省 24（约一行文字高）
-sh scripts/run.sh main.py detail-batch --items='[{"source":1,"id":"…","pic_url":"…"}]'
+python3 scripts/main.py detail-batch --items='[{"source":1,"id":"…","pic_url":"…"}]'
 
 # 备注普遍两行：整批统一 48
-sh scripts/run.sh main.py detail-batch --preview-width=48 \
+python3 scripts/main.py detail-batch --preview-width=48 \
   --items='[{"source":1,"id":"…","pic_url":"…"},{"source":2,"id":"…","pic_url":"…"}]'
 ```
 
@@ -355,13 +355,13 @@ sh scripts/run.sh main.py detail-batch --preview-width=48 \
 
 ```shell
 # 回答已落盘时（推荐）
-sh scripts/run.sh check_answer.py --file /tmp/answer.md
+python3 scripts/check_answer.py --file /tmp/answer.md
 
 # 直接从标准输入
-cat /tmp/answer.md | sh scripts/run.sh check_answer.py
+cat /tmp/answer.md | python3 scripts/check_answer.py
 
 # 临时内联（注意引号转义）
-sh scripts/run.sh check_answer.py --text '……回答原文……'
+python3 scripts/check_answer.py --text '……回答原文……'
 ```
 
 脚本输出的 JSON 里 `violations` 逐条给出违规行号与原因，`instruction` 是可直接照做的
@@ -496,4 +496,4 @@ sh scripts/run.sh check_answer.py --text '……回答原文……'
 - [ ] 【购买链接】在第 2 列（紧跟【预览】），没有被放到最后一列；最长的备注列在最后
 - [ ] 要放图的每一行，用的是该行 `detail-batch` 返回的 `data.preview.url`（未自行拼接或修改参数）
 - [ ] `data.preview` 为 `null` 的行已降级为纯文字（没塞原图、没用行内 HTML）；若整列都无图已删掉【预览】列
-- [ ] 已跑 `sh scripts/run.sh check_answer.py --file <回答文件>`，退出码为 0
+- [ ] 已跑 `python3 scripts/check_answer.py --file <回答文件>`，退出码为 0

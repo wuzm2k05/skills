@@ -7,9 +7,9 @@
 3. 把云端返回的 JSON 原样打印到 stdout。
 
 所有请求头伪装、上游限流、品类与耗材映射、未命中日志落盘都在云端完成。
-仅依赖 Python 标准库（``urllib``），无需安装任何三方包——**也不需要 uv**：
-用 ``scripts/run.sh``（Windows 上是 ``scripts\\run.bat``）启动，它会自找一个可用的
-解释器（优先平台自带的那个）。真实最低版本约 3.8，见入口脚本的探测顺序。
+仅依赖 Python 标准库（``urllib``），**没有任何三方依赖，也不需要 uv**：直接
+``python3 scripts/main.py …`` 跑就行（``python3`` 由平台自带，见 ``SKILL.md`` 的
+``requires.bins``）。真实最低版本约 3.8。
 
 **版本号的唯一来源是 ``SKILL.md`` 的 frontmatter**：本脚本每次启动时从中读一次
 （见 ``skill_version()``），不再自己写一份常量——两处手写必然漂移。

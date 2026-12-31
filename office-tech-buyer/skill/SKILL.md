@@ -23,9 +23,11 @@ metadata:
   openclaw:
     emoji: "🖨️"
     icon: "_icon.png"
-    # 零安装依赖：不声明 requires.bins。scripts/ 下两个脚本是纯标准库 Python（约 3.8+），
-    # 用 WorkBuddy 自带的解释器跑即可——入口脚本 scripts/run.sh（Windows 用 run.bat）
-    # 会自己找到它，所以既不需要 uv，也不需要用户装 Python。详见 run.sh 顶部说明。
+    # 依赖：只要一个 python3，**不需要 uv，也不需要用户装任何东西**——
+    # WorkBuddy 自带它，并且会把自带的 bin 目录前置到命令的 PATH 里。
+    # 两个脚本都是纯标准库 Python（约 3.8+），所以这就是全部依赖。
+    requires:
+      bins: [python3]
     env:
       - name: OFFICE_BUYER_SERVER_URL
         description: "云端比价服务地址，默认 https://api.ninenode.com/api/office-buyer（本机自测填 http://localhost:11443）"
@@ -54,28 +56,27 @@ source:
 
 ## 命令说明
 
-> **怎么启动脚本**：下面全部命令都用 `sh scripts/run.sh <脚本> …`。
-> - Windows 宿主（cmd/PowerShell）：用 `scripts\run.bat <脚本> …`
->   ⚠️ **Windows 下含空格的参数必须用双引号**：`--keyword="惠普 M126a"`。
->   cmd 只认双引号（单引号不是引号），写成 `--keyword='惠普 M126a'` 会被拆成两个参数，
->   报 `unrecognized arguments: M126a`。POSIX shell 上单双引号都可以（下面示例用单引号）。
-> - 参数原样透传；解释器找不到时退出码 **127**（并打印排查步骤）。
-> - 想看它到底挑了哪个解释器：`sh -x scripts/run.sh …` 或直接读 `scripts/run.sh` 的探测顺序。
+> **怎么跑脚本**：下面全部命令都是 `python3 scripts/<脚本> …`。
+> - **不需要装任何东西**：只要 `python3`。
+> - 路径按**技能根目录**算（工作目录不是技能根目录时，用绝对路径：
+>   `python3 <技能目录>/scripts/main.py …`）。
+> - 退出码：`main.py` / `check_answer.py` 各自定义（见下）；`python3` 本身找不到时
+>   报的是 shell 的 `command not found`（127），那是环境问题，不是脚本问题。
 
 ### 搜索设备或耗材
 
 ```shell
 # 主设备/整机
-sh scripts/run.sh main.py search --source=0 --keyword='惠普 M126a'
-sh scripts/run.sh main.py search --source=0 --keyword='戴尔 PowerEdge R750'
-sh scripts/run.sh main.py search --source=0 --keyword='联想 ThinkCentre M730q 台式机'
-sh scripts/run.sh main.py search --source=0 --keyword='A4 复印纸 70g'
+python3 scripts/main.py search --source=0 --keyword='惠普 M126a'
+python3 scripts/main.py search --source=0 --keyword='戴尔 PowerEdge R750'
+python3 scripts/main.py search --source=0 --keyword='联想 ThinkCentre M730q 台式机'
+python3 scripts/main.py search --source=0 --keyword='A4 复印纸 70g'
 
 # 配套耗材：品牌 + 产品名 + 耗材类别词（两轮兜底，详见下节）
-sh scripts/run.sh main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
+python3 scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
 
 # 指定渠道与页码
-sh scripts/run.sh main.py search --source=2 --keyword='奔图 P2200' --page=2
+python3 scripts/main.py search --source=2 --keyword='奔图 P2200' --page=2
 ```
 
 **退出码**：`0` 成功；`1` 没指定子命令；`2` 这次调用失败——包括**参数不合法**（`--source`
@@ -87,7 +88,7 @@ sh scripts/run.sh main.py search --source=2 --keyword='奔图 P2200' --page=2
 ### 查询购买详情（**一次回答只调这一次**）
 
 ```shell
-sh scripts/run.sh main.py detail-batch --preview-width=48 \
+python3 scripts/main.py detail-batch --preview-width=48 \
   --items='[{"source":1,"id":"NB0b...","pic_url":"https://img.alicdn.com/..."},
             {"source":2,"id":"ELTq...","pic_url":"https://img14.360buyimg.com/..."}]'
 ```
@@ -140,12 +141,12 @@ sh scripts/run.sh main.py detail-batch --preview-width=48 \
 
 ```shell
 # 第 1 轮：用型号做基线，从标题读出「品牌 = 小米、产品名 = 台式净饮机」
-sh scripts/run.sh main.py search --source=0 --keyword='MRH152'
+python3 scripts/main.py search --source=0 --keyword='MRH152'
 
 # 第 2 轮：换成品牌 + 产品名 + 类别词 —— 官方店在这里
-sh scripts/run.sh main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
-sh scripts/run.sh main.py search --source=0 --keyword='惠普 多功能一体机 墨盒'
-sh scripts/run.sh main.py search --source=0 --keyword='戴尔 服务器 硬盘托架'
+python3 scripts/main.py search --source=0 --keyword='小米 台式净饮机 滤芯'
+python3 scripts/main.py search --source=0 --keyword='惠普 多功能一体机 墨盒'
+python3 scripts/main.py search --source=0 --keyword='戴尔 服务器 硬盘托架'
 ```
 
 - **为什么第二轮不带型号**：**家电/数码品类的官方标题不写型号代码**——小米官方写
@@ -204,7 +205,7 @@ sh scripts/run.sh main.py search --source=0 --keyword='戴尔 服务器 硬盘�
 （表格行高 = 该行各单元格高度的最大值）、为什么取最高行、以及尺寸表为什么从云端查。
 
 > ⚠️ 两条别踩：**不要在本地维护"支持哪些尺寸"的名单**（各 CDN 接受度不同，
-> 用 `sh scripts/run.sh main.py meta` 查云端）；**渲染时读 `data.preview.width`（实际值），
+> 用 `python3 scripts/main.py meta` 查云端）；**渲染时读 `data.preview.width`（实际值），
 > 不要读你请求的那个值**（吸附时不一致，如请求 96 实际 100）。
 
 ### 交付前自检（强制）
@@ -213,8 +214,8 @@ sh scripts/run.sh main.py search --source=0 --keyword='戴尔 服务器 硬盘�
 说明购买链接没写进表格，必须按它给出的 `instruction` 重新生成，不得直接输出：
 
 ```shell
-sh scripts/run.sh check_answer.py --file /tmp/answer.md   # 回答已落盘（推荐）
-cat /tmp/answer.md | sh scripts/run.sh check_answer.py    # 从标准输入
+python3 scripts/check_answer.py --file /tmp/answer.md   # 回答已落盘（推荐）
+cat /tmp/answer.md | python3 scripts/check_answer.py    # 从标准输入
 ```
 
 退出码 `0` 通过，`1` 有必须修正项，`2` 输入有问题。产物为 JSON：`violations`
@@ -226,7 +227,7 @@ cat /tmp/answer.md | sh scripts/run.sh check_answer.py    # 从标准输入
 自检反复不改过、或者任何需要优化的地方，**正常回答不要调用它**。
 
 ```shell
-sh scripts/run.sh main.py feedback \
+python3 scripts/main.py feedback \
   --summary='用户抱怨搜不到奔图 P2200 的兼容硒鼓，两轮兜底后仍无官方店结果' \
   --stage=search --exit-code=2 --keyword='奔图 P2200'
 ```
@@ -269,7 +270,7 @@ sh scripts/run.sh main.py feedback \
 - **区分供应类型**：原装与第三方兼容耗材必须分栏或分行展示，不得混价比较。
 - **纸品按单价横比**：复印纸/文具类必须折算到「¥/包」「¥/卷」「¥/支」再比较总价。
 - **必附数据来源声明**。
-- **交付前跑自检**：`sh scripts/run.sh check_answer.py`，退出码非 0 必须重新生成（见上）。
+- **交付前跑自检**：`python3 scripts/check_answer.py`，退出码非 0 必须重新生成（见上）。
 - **真出问题时上报一次**（用户抱怨 / 脚本报错 / 结果明显不对）：`main.py feedback`
   ——**只写你自己的总结，不粘用户原话**，且**不影响**回答交付（见上）。
 

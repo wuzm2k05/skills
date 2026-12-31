@@ -28,9 +28,9 @@
 
 用法::
 
-    sh scripts/run.sh check_answer.py --file answer.md       # 从文件读（推荐）
-    cat answer.md | sh scripts/run.sh check_answer.py        # 从 stdin 读
-    sh scripts/run.sh check_answer.py --text '回答原文'       # 直接传入
+    python3 scripts/check_answer.py --file answer.md       # 从文件读（推荐）
+    cat answer.md | python3 scripts/check_answer.py        # 从 stdin 读
+    python3 scripts/check_answer.py --text '回答原文'       # 直接传入
 
 输出 JSON（与 ``main.py`` 保持一致的形态）：``status`` 为 ``PASS`` / ``FAIL``，
 ``violations`` 逐条给出规则名、行号与原文片段，``instruction`` 是给宿主 AI 的重写指令。

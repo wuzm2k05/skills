@@ -522,7 +522,7 @@ jq -r 'select(.path|endswith("/detail/batch")) | .preview_reason' logs/api.log |
 
 ```bash
 # 技能端（推荐走 skill 的封装，本地不校验枚举）
-sh scripts/run.sh main.py feedback \
+python3 scripts/main.py feedback \
   --summary='用户抱怨搜不到奔图 P2200 的兼容硒鼓，两轮兜底后仍无官方店结果' \
   --stage=search --exit-code=2 --keyword='奔图 P2200'
 
